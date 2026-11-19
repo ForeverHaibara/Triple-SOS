@@ -1,4 +1,5 @@
-from typing import TYPE_CHECKING, Optional, Tuple
+from itertools import combinations
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from sympy import Add, Poly
 from sympy.combinatorics import Permutation, PermutationGroup
@@ -10,6 +11,8 @@ from ....utils.monomials import arraylize_sp, invarraylize, poly_reduce_by_symme
 
 if TYPE_CHECKING:
     from sympy import Symbol
+    from sympy.polys.domains.domainelement import DomainElement
+    from sympy.polys.rings import PolyElement
 
     from ....utils.expressions import Coeff
 
@@ -89,6 +92,11 @@ def _lift_sym_axis_to_D4(
 
     The conversion is not unique so we only return one of them
     by employing a linear-time algorithm.
+
+    >>> from sympy.abc import a, b, c, d
+    >>> f = Poly(a + b + 2, a, b, domain="QQ")
+    >>> _lift_sym_axis_to_D4(f, (c, d), 1).as_expr()
+    a + b + c + d
     """
     if mod_poly is None:
         mod_poly = _lift_sym_axis_to_D4_part1(poly, gens, degree)
@@ -98,7 +106,7 @@ def _lift_sym_axis_to_D4(
     rest, _ = (poly - mod_poly.eval(3,1).eval(2,1)).div((a-b).as_poly(a,b)**2)
 
     dt = {}
-    for (m, n), v in rest.rep.terms():
+    for (m, n), v in rest.rep.to_dict().items():
         if m < n:
             continue
         r, s = (degree - m - n + 1 - 2)//2, (degree - m - n - 2)//2
@@ -128,9 +136,142 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
     """
     Vandermonde Reduction method (VR).
 
+    By symmetry and homogeneity, each first partial at (1,1,1,1) equals
+    `deg(F)*F(1,1,1,1)/4`. Thus the diagonal zero implies a double root at 1
+    on the axis. Check divisibility before constructing a correction.
+
     See also in :mod:`triples.core.structsos.ternary.dense_symmetric`.
+
+    Examples
+    --------
+    :: sym = "sym"
+
+    => s(a3bc(a-b)(a-c)+a3(a-b)2(c-d)2)
+
+    => s(a5(a-b)(a-c))
     """
-    return _quaternary_dense_symmetric_vanish2(coeff)
+    restriction = coeff.rep.evaluate([(x, coeff.domain.one) for x in coeff.ring.gens[1:]])
+    if not restriction:
+        return _quaternary_dense_symmetric_vanish2(coeff)
+    if real >= 2 or not coeff.domain.is_Field:
+        return None
+
+    axis, rem = restriction.div((restriction.ring.gens[0] - 1)**2)
+    if rem:
+        return None
+    try:
+        if not all(coeff.prove_implicit(v) for v in axis.values()):
+            return None
+    except TypeError:
+        # The coefficient domain may leave the sign of a parameter undecided.
+        return None
+    return _quaternary_dense_symmetric_axis(coeff, axis)
+
+
+def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool):
+    """Lift the monomials of `F(a,1,1,1)/(a-1)**2` to weighted squares.
+
+    For the lift at the original degree, use a weight `(ab)**t * c**r * d**s`
+    and the square of `(a-b)*L_k`. In `L_k`, subtract `c**k` from `a**k + b**k`
+    when c carries an extra power, and use the average of `c**k` and `d**k`
+    when their weights coincide.
+    The 12 permutations with the distinct variable in {a,b} contribute the
+    same term on (x,y,y,y); the other terms vanish. Choose t with the parity
+    of m so that `t+2*k = m` and `t+r+s = n`, balancing t, r, s near `n/3`.
+
+    With the quadratic multiplier, only the six permutations with the
+    distinct variable in a need to contribute. Average the three products
+    `(a-b)*(a-c)`, `(a-b)*(a-d)`, `(a-c)*(a-d)` before squaring. This preserves
+    the axis and removes their nonnegative variance from the correction.
+    Each squared difference of the three products is a permutation of
+    `(a-b)**2*(c-d)**2`, which vanishes on the axis.
+
+    For a degree-five input with axis quotient `a**3`, the construction
+    needs the quadratic multiplier, so the correction restricts to
+    `a**3*(a-1)**4`.
+
+    >>> from sympy.abc import a, b, c, d
+    >>> from triples.utils.expressions import Coeff
+    >>> coeff = Coeff(Poly(a**5, a, b, c, d))
+    >>> axis = Coeff(Poly(a**3, a)).rep
+    >>> _quaternary_axis_squares(coeff, axis, lifted=False) is None
+    True
+    >>> (weight, kernel), = _quaternary_axis_squares(coeff, axis, lifted=True)
+    >>> correction = _sym_sum_poly(coeff.from_rep(weight * kernel**2).as_poly())
+    >>> correction.eval(b, 1).eval(c, 1).eval(d, 1).as_expr() == (a**3*(a-1)**4).expand()
+    True
+    """
+    ring = coeff.ring
+    a, b, c, d = ring.gens
+    degree = coeff.total_degree() - 2
+    if lifted:
+        ab, ac, ad = a-b, a-c, a-d
+        kernel = (ab*ac + ab*ad + ac*ad).quo_ground(3)
+    weights: Dict["PolyElement", Dict[Tuple[int, int, int, int], "DomainElement"]] = {}
+    for (m,), value in axis.terms():
+        n = degree - m
+        if lifted:
+            t, j = divmod(n, 3)
+            exponents = (m, t + (j >= 1), t + (j == 2), t)
+            multiplicity = 6
+        else:
+            t = min(m, n // 3)
+            t -= (m - t) % 2
+            if t < 0 or (t + 2 <= m and n - 3*t > 3):
+                t += 2
+            if t > n:
+                return None
+            k = (m - t) // 2
+            r, s = (n - t + 1)//2, (n - t)//2
+            kernel = a-b
+            if k:
+                repeated = c**k if r != s else (c**k + d**k).quo_ground(2)
+                kernel *= a**k + b**k - repeated
+            exponents = (t, t, r, s)
+            multiplicity = 12
+        weights.setdefault(kernel, {})[exponents] = value / multiplicity
+    return [(ring.from_dict(weight), kernel) for kernel, weight in weights.items()]
+
+
+def _quaternary_dense_symmetric_axis(coeff: "Coeff", axis: "PolyElement"):
+    """Match F(a,b,b,b), then apply the double-vanishing solver.
+
+    If a symmetric R vanishes on (a,b,b,b), then R(a,b,1,1) and its
+    derivative in a vanish at a=1. Indeed, at (1,b,1,1) the three partials
+    in the equal variables coincide, and their sum is zero by differentiating
+    R(b,t,t,t)=0. By symmetry in a,b, both squared factors divide R(a,b,1,1).
+
+    The lifted attempt uses `Q = sum((x-y)**2 for x<y)/3`, with
+    `Q(a,b,b,b) = (a-b)**2`. Its correction matches `Q*F` directly on the axis,
+    so square terms vanishing on that axis need not be included. Q is
+    positive off the diagonal, and F vanishes on the diagonal itself.
+    """
+    ring = coeff.ring
+    poly = coeff.as_poly()
+    for lifted in (False, True):
+        terms = _quaternary_axis_squares(coeff, axis, lifted)
+        if terms is None:
+            continue
+        correction = sum((weight * kernel**2 for weight, kernel in terms), ring.zero)
+        correction = _sym_sum_poly(coeff.from_rep(correction).as_poly())
+        target = poly
+        if lifted:
+            multiplier = sum(((x-y)**2 for x, y in combinations(ring.gens, 2)), ring.zero).quo_ground(3)
+            target = coeff.from_rep(coeff.rep * multiplier).as_poly()
+        rest = target - correction
+        solution = 0 if rest.is_zero else _quaternary_dense_symmetric_vanish2(coeff.from_poly(rest))
+        if solution is None:
+            continue
+        correction_expr = Add(*(
+            coeff.symmetric_sum(weight.as_expr() * kernel.as_expr()**2)
+            for weight, kernel in terms
+        ))
+        solution += correction_expr
+        if lifted:
+            a, b, _, _ = coeff.gens
+            return solution / (coeff.symmetric_sum((a-b)**2) / 12)
+        return solution
+    return None
 
 
 def _quaternary_symmetric_recur(coeff: "Coeff", real=True):
@@ -163,6 +304,8 @@ def _quaternary_dense_symmetric_vanish2(coeff: "Coeff"):
     --------
     :: sym = "sym"
 
+    => s(a(a-b)2(c-d)2)
+
     => s((a+b-c-d)2(a-c)(a-d)(b-c)(b-d))
 
     => s(a4b(a-c)(a-d)(b-c)(b-d)) # doctest:+SKIP
@@ -182,7 +325,7 @@ def _quaternary_dense_symmetric_vanish2(coeff: "Coeff"):
 
     # if sym.div((c-d).as_poly(c,d,domain=poly.domain)**2)[1].is_zero:
     #     return _quaternary_dense_symmetric_vanish_xyzz(coeff)
-    sol = _quaternary_dense_symmetric_vanish2_liftfree(coeff)
+    sol = _quaternary_dense_symmetric_vanish2_liftfree(coeff, sym=sym)
     if sol is not None:
         return sol
 
@@ -204,7 +347,7 @@ def _quaternary_dense_symmetric_vanish2(coeff: "Coeff"):
 
     n = poly.total_degree() - 6
     alt = per({((n-(i+j))//2, (n-(i+j)+1)//2, i, j): v/2
-        for (i,j), v in alt_proj.rep.terms()})
+        for (i,j), v in alt_proj.rep.to_dict().items()})
     alt = alt + per({(m[1], m[0], m[2], m[3]): v
         for m, v in alt.rep.terms()})
 
