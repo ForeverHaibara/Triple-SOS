@@ -1,7 +1,7 @@
 from itertools import combinations
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-from sympy import Add, Poly
+from sympy import Add, Mul, Poly
 from sympy.combinatorics import Permutation, PermutationGroup
 
 from ..univariate import prove_univariate
@@ -149,11 +149,15 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
     => s(a3bc(a-b)(a-c)+a3(a-b)2(c-d)2)
 
     => s(a5(a-b)(a-c))
+
+    => s(a5cd(a-b)(a-c))
+
+    => s(a6(a-b)(a-c))
     """
     restriction = coeff.rep.evaluate([(x, coeff.domain.one) for x in coeff.ring.gens[1:]])
     if not restriction:
         return _quaternary_dense_symmetric_vanish2(coeff)
-    if real >= 2 or not coeff.domain.is_Field:
+    if real >= 2:
         return None
 
     axis, rem = restriction.div((restriction.ring.gens[0] - 1)**2)
@@ -323,8 +327,9 @@ def _quaternary_dense_symmetric_vanish2(coeff: "Coeff"):
         return None
     wrap = coeff.wrap
 
-    # if sym.div((c-d).as_poly(c,d,domain=poly.domain)**2)[1].is_zero:
-    #     return _quaternary_dense_symmetric_vanish_xyzz(coeff)
+    sol = _quaternary_dense_symmetric_vanish2_by_pairs(coeff, sym)
+    if sol is not None:
+        return sol
     sol = _quaternary_dense_symmetric_vanish2_liftfree(coeff, sym=sym)
     if sol is not None:
         return sol
@@ -370,10 +375,103 @@ def _quaternary_dense_symmetric_vanish2(coeff: "Coeff"):
     disc = ((a - c)**2*(b - c)**2*(a - d)**2*(b - d)**2*(c - d)**2*(a - b)**2)
 
     const, alt = alt.primitive()
-    main = 4*const*SymmetricSum((a - c)**2*(b - c)**2*(a - d)**2*(b - d)**2*(c - d)**2*alt.as_expr())\
-        + 2*SymmetricSum((a - c)**2*(a - d)**2*(b - c)**2*(b - d)**2*dih_sol)
+    cross = (a-c)**2*(a-d)**2*(b-c)**2*(b-d)**2
+    main = 4*const*SymmetricSum(cross*(c-d)**2*alt.as_expr())
+    main += 2*Add(*(SymmetricSum(cross*term) for term in Add.make_args(dih_sol)))
     sol = (rest_expr*disc + main)/SymmetricSum((a-b)**2*(c-d)**2)
     return sol
+
+
+def _quaternary_dense_symmetric_vanish2_by_pairs(coeff: "Coeff", sym: Poly):
+    """Lift the two collision restrictions using two explicit squares.
+
+    Let `S(x,y,z) = F(x,y,z,z)/((x-z)*(y-z))**2` and `T(x,z) = S(x,x,z)`.
+    With `Y = ((a-b)*(c-d))**2`, the restriction of `Sym(Y*T(a,b))/16`,
+    divided by the same factors, is `(T(x,z)+T(y,z))/2`. Subtracting this
+    leaves a multiple of `(x-y)**2`. If its quotient is `z**k*W(x,y,z)`
+    with symmetric `W` of nonnegative coefficients, lift it by
+    `Sym(d**k*W(a,b,c)*((a-b)*(a-c)*(b-c))**2)/12`.
+
+    The remaining symmetric polynomial vanishes on every collision plane,
+    so the square of the four-variable Vandermonde divides it.
+
+    Examples
+    --------
+    :: sym = "sym"
+
+    => s(a2b2(a-b)4(c-d)2+d3(a+b+c)(a-b)2(a-c)2(b-c)2)
+    """
+    if sym.is_zero:
+        return None
+
+    margin = coeff.from_poly(sym).rep
+    ring = margin.ring
+    x, y = ring.gens
+    degree = coeff.total_degree() - 4
+    # Keep common powers spread across all four variables in the lift.
+    common = min(min(i, j, (degree - i - j)//2) for i, j in margin)
+    if common:
+        margin = ring.from_dict({(i - common, j - common): v for (i, j), v in margin.items()})
+        degree -= 4*common
+
+    axis: Dict[int, "DomainElement"] = {}
+    for (i, j), value in margin.items():
+        axis[i+j] = axis.get(i+j, coeff.domain.zero) + value
+    pair = ring.from_dict({(i, degree-i): v for i, v in axis.items()})
+    projection = (ring.from_dict({(i, 0): v for i, v in axis.items()})
+                  + ring.from_dict({(0, i): v for i, v in axis.items()})).quo_ground(2)
+    triple, rem = (margin - projection).div((x-y)**2)
+    if rem:
+        return None
+
+    ring4 = coeff.ring
+    a, b, c, d = ring4.gens
+    triple_weight = ring4.zero
+    if triple:
+        if not all(coeff.wrap(v) >= 0 for v in triple.values()):
+            return None
+        # A symmetric W has the same minimum exponent in x, y and z.
+        power = min(degree-2-i-j for i, j in triple) - min(i for i, _ in triple)
+        if power < 0:
+            return None
+        weights = {(i, j, degree-2-i-j-power, power): v for (i, j), v in triple.items()}
+        if any(weights.get((k, j, i, s)) != v for (i, j, k, s), v in weights.items()):
+            return None
+        triple_weight = ring4.from_dict(weights).quo_ground(12)
+
+    pair_layers = _symmetric_binary_squares(coeff, pair)
+    if pair_layers is None:
+        return None
+    pair_weight = ring4.from_dict({(i, j, 0, 0): v for (i, j), v in pair.items()}).quo_ground(16)
+    pair_diff = (a-b)*(c-d)
+    triple_diff = (a-b)*(a-c)*(b-c)
+    common_weight = (a*b*c*d)**common
+    lifted = common_weight*(pair_weight*pair_diff**2 + triple_weight*triple_diff**2)
+    rest = coeff.as_poly() - _sym_sum_poly(coeff.from_rep(lifted).as_poly())
+    sol = 0
+    if not rest.is_zero:
+        disc = ring4.one
+        for u, v in combinations(ring4.gens, 2):
+            disc *= (u-v)**2
+        rest, rem = rest.div(coeff.from_rep(disc).as_poly())
+        if not rem.is_zero:
+            return None
+        sol = _quaternary_symmetric_recur(coeff.from_poly(rest))
+        if sol is None:
+            return None
+        sol *= Mul(*((u-v)**2 for u, v in combinations(coeff.gens, 2)))
+
+    a, b, c, d = coeff.gens
+    replace = dict(zip(sym.gens, (a, b)))
+    pair_sol = Add(*(
+        coeff.symmetric_sum(weight.as_expr().xreplace(replace)*(a-b)**(2*i+2)*(c-d)**2)
+        for i, weight in enumerate(pair_layers) if weight
+    )) / 16
+    scale, triple_weight = triple_weight.primitive()
+    triple_sol = coeff.to_sympy(scale) * coeff.symmetric_sum(
+        triple_weight.as_expr().together()*(a-b)**2*(a-c)**2*(b-c)**2
+    )
+    return sol + common_weight.as_expr()*Add(pair_sol, triple_sol)
 
 
 def _quaternary_dense_symmetric_vanish2_liftfree(coeff: "Coeff", sym=None):
@@ -450,13 +548,52 @@ def _quaternary_dense_symmetric_vanish2_liftfree(coeff: "Coeff", sym=None):
         disc = ((a - c)**2*(b - c)**2*(a - d)**2*(b - d)**2*(c - d)**2*(a - b)**2)
 
     SymmetricSum = coeff.symmetric_sum
-    return SymmetricSum(dih_sol * (a-b)**2*(c-d)**2)/16 + disc * rest_expr/16
+    main = Add(*(SymmetricSum(term*(a-b)**2*(c-d)**2) for term in Add.make_args(dih_sol)))
+    return (main + disc*rest_expr)/16
 
 #####################################################################
 #
 #                            Asymmetric
 #
 #####################################################################
+
+def _symmetric_binary_squares(coeff: "Coeff", poly: "PolyElement") -> Optional[List["PolyElement"]]:
+    """Peel a symmetric binary form along `a=b` by balanced monomials.
+
+    At degree `2*k`, use `(a*b)**k` to match the value at `(1,1)`.
+    At degree `2*k+1`, use `(a*b)**k*(a+b)/2`. The residual is divisible
+    by `(a-b)**2`. Repeat until the quotient has nonnegative coefficients
+    or a negative diagonal value prevents this decomposition.
+    Return the weights in order of increasing powers of `(a-b)**2`,
+    including zero weights so each index gives the correct exponent.
+
+    >>> from sympy.abc import a, b
+    >>> from triples.utils.expressions import Coeff
+    >>> f = Coeff(Poly(a**4+b**4-a**2*b**2, a, b))
+    >>> [weight.as_expr() for weight in _symmetric_binary_squares(f, f.rep)]
+    [a**2*b**2, a**2 + 2*a*b + b**2]
+    """
+    ring = poly.ring
+    a, b = ring.gens
+    diff = (a-b)**2
+    terms = []
+    while poly:
+        if all(coeff.wrap(v) >= 0 for v in poly.values()):
+            terms.append(poly)
+            break
+        diagonal = sum(poly.values(), ring.domain.zero)
+        if coeff.wrap(diagonal) < 0:
+            return None
+        k, odd = divmod(sum(next(iter(poly))), 2)
+        weight = ring.term_new((k, k), diagonal)
+        if odd:
+            weight = (weight*(a+b)).quo_ground(2)
+        poly, rem = (poly - weight).div(diff)
+        if rem:
+            return None
+        terms.append(weight)
+    return terms
+
 
 @structsos_reorder_symmetry(groups=(2, 2))
 def quaternary_dense_dihedral(coeff: "Coeff"):
@@ -468,9 +605,12 @@ def _quaternary_dense_dihedral_by_level(coeff: "Coeff"):
     Solve a 4-var homogeneous dihedral inequality
     by writing it as `Σ f(a,b)*c**r*d**s` where
     `f(a,b)` is symmetric with respect to a, b.
+    Group the binary weights from all levels by their power of `(a-b)**2`.
 
     Examples
     --------
+    => a2b2(c-d)2(c2+d2)+c2d2(a-b)2(a2+b2)
+
     => (a+c)(b+d)(ac+bd)((s(ab)+ac+bd))-3abcds(a)2 # doctest:+SKIP
     """
     a, b, c, d = coeff.gens
@@ -495,7 +635,6 @@ def _quaternary_dense_dihedral_by_level(coeff: "Coeff"):
         # has odd-degree terms -> fall back to solver for non-negative coefficients
         return _nng_fallback()
 
-    level_proof = {}
     def hom_proof(proof, gen: "Symbol", degree: int):
         """
         Restore the solution from the homogenized proof.
@@ -511,26 +650,34 @@ def _quaternary_dense_dihedral_by_level(coeff: "Coeff"):
         return Add(*lst)
 
     degree = coeff.total_degree()
+    square_weights: Dict[int, Dict[Tuple[int, int, int, int], "DomainElement"]] = {}
+    terms = []
     for (r, s), cfs in levels:
-        # compute q = f(a,b) + f(b,a)
-        q = Poly(dict(cfs), a, b, domain=coeff.domain)
-        q = q + Poly({(m, n): v for (n, m), v in cfs.items()},
-                     a, b, domain=coeff.domain)
-        q = q.eval((1,)).mul_ground(q.domain.one/2)
+        # Average f(a,b) and f(b,a) within this level.
+        q = coeff.from_dict(dict(cfs), (a, b))
+        ring = q.ring
+        binary = (q.rep + ring.from_dict(
+            {(m, n): v for (n, m), v in cfs.items()})).quo_ground(2)
+        layers = _symmetric_binary_squares(coeff, binary)
+        if layers is not None:
+            for i, weight in enumerate(layers):
+                if weight:
+                    square_weights.setdefault(i, {}).update(
+                        {(m, n, r, s): v for (m, n), v in weight.items()})
+            continue
 
-        # print(r, s,  Poly(dict(cfs), coeff.gens[:2], domain=coeff.domain))
-        proof = prove_univariate(q, return_type='list')
+        univariate = q.from_rep(binary).as_poly().eval((1,))
+        proof = prove_univariate(univariate, return_type='list')
         if proof is None:
             # prove on R+
             if is_nng_cfs:
                 return _nng_fallback()
-            proof = prove_univariate(q, (0, None), return_type='list')
+            proof = prove_univariate(univariate, (0, None), return_type='list')
         if proof is None:
             return None
-        level_proof[(r, s)] = hom_proof(proof, coeff.gens[0], degree - r - s)
+        terms.append(CyclicSum(c**r*d**s*hom_proof(proof, a, degree - r - s), coeff.gens, dih))
 
-    sol = Add(*[
-        CyclicSum(c**r*d**s*proof, coeff.gens, dih)
-            for (r, s), proof in level_proof.items()
-    ])
-    return sol
+    for i, weights in square_weights.items():
+        weight = coeff.ring.from_dict(weights).as_expr().together()
+        terms.append(CyclicSum((a-b)**(2*i)*weight, coeff.gens, dih))
+    return Add(*terms)
