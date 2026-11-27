@@ -1,6 +1,6 @@
 from functools import lru_cache, partial
 from itertools import combinations
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from sympy import Add, Mul, Poly
 from sympy.combinatorics import Permutation, PermutationGroup
@@ -68,7 +68,7 @@ def _collision_margin(coeff: "Coeff") -> Optional[Poly]:
     return None if rem else coeff.from_rep(margin).as_poly()
 
 
-def _two_pair_trace(face: "PolyElement", degree: int) -> "PolyElement":
+def _axis22_trace(face: "PolyElement", degree: int) -> "PolyElement":
     """Homogenize the diagonal `face(x,x)` to the given total `degree`.
 
     The binary polynomial `face` has degree at most `degree`. A term
@@ -82,6 +82,18 @@ def _two_pair_trace(face: "PolyElement", degree: int) -> "PolyElement":
         m = (i+j, degree-i-j)
         trace[m] = trace.get(m, face.ring.domain.zero) + value
     return face.ring.from_dict(trace)
+
+
+def _axis22_quotient(margin: "PolyElement", projection: "PolyElement") -> Optional["PolyElement"]:
+    """Return `(margin-projection)/(x-y)**2` in the binary ring, if exact.
+
+    The two polynomials represent the collision-plane quotient and the
+    projection of a correction to it. For symmetric binary polynomials,
+    exactness is equivalent to matching their diagonal, the two-pair trace.
+    """
+    x, y = margin.ring.gens
+    quotient, rem = (margin-projection).div((x-y)**2)
+    return None if rem else quotient
 
 
 def _balanced_power(x, y, n):
@@ -167,7 +179,7 @@ def _symmetric_binary_squares(coeff: "Coeff", poly: "PolyElement") -> Optional[L
     return terms
 
 
-def _lift_sym_axis_to_D4_part1(
+def _lift_axis22_to_D4(
     poly: Poly,
     gens: Tuple["Symbol", "Symbol"],
     degree: int
@@ -179,7 +191,12 @@ def _lift_sym_axis_to_D4_part1(
     exists. The D4 symmetry preserves the pairing `{a,b}, {c,d}`.
 
     The modular lift fixes the value on `a=b` and leaves the multiple of
-    `(a-b)**2` to be matched separately.
+    `(a-b)**2` to be matched in the face211 stage.
+
+    >>> from sympy.abc import a, b, c, d
+    >>> f = Poly(a + b + 2, a, b, domain="QQ")
+    >>> _lift_axis22_to_D4(f, (c, d), 1).as_expr()
+    a + b + c + d
     """
     q = {}
     for (n, m), v in poly.rep.terms():
@@ -222,48 +239,19 @@ def _lift_sym_axis_to_D4_part1(
     return q2
 
 
-def _lift_sym_axis_to_D4(
-    poly: Poly,
-    gens: Tuple["Symbol", "Symbol"],
-    degree: int,
-    mod_poly: Optional[Poly] = None
-) -> Optional[Poly]:
+def _lift_face211_to_D4(quotient: "PolyElement", ring, degree: int) -> "PolyElement":
+    """Lift `(c-d)**2*quotient(c,d)` from `a=b=1` to a D4 form.
+
+    The result has total degree `degree` and vanishes whenever both
+    pairs are equal. The quotient is symmetric in its two generators.
     """
-    Given a symmetric binary polynomial `poly = f(a,b)` and new generators
-    `gens = (c,d)`, construct a homogeneous `g(a,b,c,d)` of the given
-    `degree` satisfying `g(a,b,1,1) == f(a,b)`, assuming such a lift exists.
-    The D4 symmetry preserves the pairing `{a,b}, {c,d}`.
-
-    If supplied, `mod_poly` must have the same degree and symmetry and
-    already satisfy `mod_poly(a,b,1,1) == f(a,b) (mod (a-b)**2)`.
-    Otherwise compute this intermediate lift with
-    :func:`_lift_sym_axis_to_D4_part1`. Return `None` if the remaining
-    difference is not divisible by `(a-b)**2`.
-
-    >>> from sympy.abc import a, b, c, d
-    >>> f = Poly(a + b + 2, a, b, domain="QQ")
-    >>> _lift_sym_axis_to_D4(f, (c, d), 1).as_expr()
-    a + b + c + d
-    """
-    if mod_poly is None:
-        mod_poly = _lift_sym_axis_to_D4_part1(poly, gens, degree)
-
-    a, b = poly.gens
-    rest, rem = (poly - mod_poly.eval(3,1).eval(2,1)).div((a-b).as_poly(a,b)**2)
-    if not rem.is_zero:
-        return None
-    if rest.is_zero:
-        return mod_poly
-
-    all_gens = poly.gens + gens
-    ring = poly.domain[all_gens].one.ring
-    x, y, _, _ = ring.gens
-    correction = (x-y)**2*_lift_binary_face(rest.rep.terms(), ring, degree-2)
+    a, b, c, d = ring.gens
+    correction = (c-d)**2*_lift_binary_face(quotient.items(), ring, degree-2, swap_pairs=True)
     swapped = ring.from_dict({(k, l, i, j): value for (i, j, k, l), value in correction.items()})
-    return mod_poly + Poly.from_dict(correction + swapped, all_gens, domain=poly.domain)
+    return correction + swapped
 
 
-def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool):
+def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool, policy=None):
     """Construct weighted squares with a prescribed restriction to `(a,1,1,1)`.
 
     Let `degree = deg(coeff)`, where `coeff` also supplies the four-variable
@@ -292,6 +280,10 @@ def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool):
     Each squared difference of the three products is a permutation of
     `(a-b)**2*(c-d)**2`, which vanishes on the axis.
 
+    With a two-pair `policy` in the quadratic lift, change the distribution
+    of spare powers among `b,c,d` and average kernels only over variables
+    with equal exponents.
+
     The solver sets `A(a) = F(a,1,1,1)/(a-1)**2` to match either `F` or
     `Q*F`, where `Q(a,1,1,1) = (a-1)**2`. For degree five and
     `A(a) = a**3`, this construction can only match the second target.
@@ -312,13 +304,31 @@ def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool):
     degree = coeff.total_degree() - 2
     if lifted:
         ab, ac, ad = a-b, a-c, a-d
-        kernel = (ab*ac + ab*ad + ac*ad).quo_ground(3)
+        product = ab*ac
+        mean = (product + ab*ad + ac*ad).quo_ground(3)
+        mean_b = (ab*(ac+ad)).quo_ground(2)
+        mean_c = (ac*(ab+ad)).quo_ground(2)
     weights: Dict["PolyElement", Dict[Tuple[int, int, int, int], "DomainElement"]] = {}
     for (m,), value in axis.terms():
         n = degree - m
         if lifted:
             t, j = divmod(n, 3)
-            exponents = (m, t + (j >= 1), t + (j == 2), t)
+            q, r, s = t + (j >= 1), t + (j == 2), t
+            kernel = mean
+            if policy is not None:
+                choice = ('outer' if m < t else 'inner') if policy == 'axis' else policy
+                if choice == 'outer':
+                    q, r, s = t, t, t+j
+                elif choice == 'middle' and j == 2:
+                    q, r, s = t+1, t, t+1
+                if j:
+                    if q > t and j == 1:
+                        kernel = mean_b
+                    elif choice == 'middle' and j == 2:
+                        kernel = mean_c
+                    else:
+                        kernel = product
+            exponents = (m, q, r, s)
             multiplicity = 6
         else:
             t = min(m, n // 3)
@@ -336,70 +346,7 @@ def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool):
             exponents = (t, t, r, s)
             multiplicity = 12
         weights.setdefault(kernel, {})[exponents] = value / multiplicity
-    return [(ring.from_dict(weight), kernel) for kernel, weight in weights.items()]
-
-
-def _pair_axis_candidates(coeff: "Coeff", axis: "PolyElement"):
-    """Generate pairs `(terms, reference)` from a prescribed univariate restriction.
-
-    Let `n = deg(coeff)`, and let `axis = A(a)` have degree at most `n-2`
-    and nonnegative coefficients. In each candidate, `terms` contains
-    pairs `(weight, kernel)` in the four-variable ring of `coeff`.
-    The sum `G = sum(Sym(weight*kernel**2))` is homogeneous of degree
-    `n+2` and satisfies `G(a,1,1,1) = (a-1)**4*A(a)`. Here `Sym` sums
-    all 24 permutations.
-
-    The accompanying `reference`, stored in the first two generators,
-    is the restriction to `(x,x,z,z)` of
-    `sum(Sym(weight*(a-b)*(a-c)))`. For a weight `a**p*b**q*c**r*d**s`,
-    the contribution is `4*(x-z)**2*(x**(p+s)*z**(q+r)+z**(p+s)*x**(q+r))`.
-    Each kernel is the product `(a-b)*(a-c)` or its average with other
-    difference products obtained by exchanging variables of equal exponent
-    among `b,c,d` in that monomial weight.
-
-    Candidates vary how they assign the spare powers after distributing
-    `n-2-p` as evenly as possible among `b,c,d`. The solver compares
-    `reference` with the two-pair restriction of its input.
-    """
-    ring = coeff.ring
-    a, b, c, d = ring.gens
-    product = (a-b)*(a-c)
-    mean = (product + (a-b)*(a-d) + (a-c)*(a-d)).quo_ground(3)
-    mean_b = ((a-b)*(2*a-c-d)).quo_ground(2)
-    mean_c = ((a-c)*(2*a-b-d)).quo_ground(2)
-    degree = coeff.total_degree() - 2
-    seen = set()
-    for policy in ('axis', 'inner', 'outer', 'middle'):
-        weights: Dict["PolyElement", Dict[Tuple[int, int, int, int], "DomainElement"]] = {}
-        reference = ring.zero
-        for (p,), value in axis.items():
-            t, j = divmod(degree-p, 3)
-            choice = ('outer' if p < t else 'inner') if policy == 'axis' else policy
-            q = r = s = t
-            kernel = product
-            if j == 0:
-                kernel = mean
-            elif j == 1 and choice != 'outer':
-                q += 1
-                kernel = mean_b
-            elif j == 2 and choice == 'inner':
-                q += 1
-                r += 1
-            elif j == 2 and choice == 'middle':
-                q += 1
-                s += 1
-                kernel = mean_c
-            else:
-                s += j
-            # The axis counts six permutations. Each two-pair orientation counts four.
-            weights.setdefault(kernel, {})[(p, q, r, s)] = value/6
-            i, k = p+s, q+r
-            reference += (ring.term_new((i,k,0,0), value)
-                          + ring.term_new((k,i,0,0), value))
-        terms = tuple((ring.from_dict(w), kernel) for kernel, w in weights.items())
-        if terms not in seen:
-            seen.add(terms)
-            yield terms, (reference*(a-b)**2).mul_ground(2).quo_ground(3)
+    return tuple((ring.from_dict(weight), kernel) for kernel, weight in weights.items())
 
 
 # Symmetric forms vanishing at (1,1,1,1)
@@ -423,6 +370,11 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
     Compute the axis quotient `F(a,1,1,1)/(a-1)**2`. A zero axis needs no
     correction and goes straight to the double-vanishing methods. The
     `real >= 2` heuristic skips the nonzero-axis case.
+
+    Match `axis31` on `(x,z,z,z)`, then `axis22` on `(x,x,z,z)`, and
+    finally `face211` on `(x,y,z,z)`. Each face211 method receives a
+    remainder with zero axis22 trace. The last remainder is divisible
+    by the squared Vandermonde.
 
     Try `F` and then `e2*F` with the same sequence of reductions and
     double-vanishing solvers, where `e2(a,1,1,1) = 3*(a+1)`. For each
@@ -484,75 +436,51 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
             e2 = sum((u*v for u, v in combinations(ring.gens, 2)), ring.zero)
             target = coeff.from_rep(coeff.rep*e2)
 
-        # The two ordinary reductions can each be used by several solvers.
-        axis_reductions = lru_cache(maxsize=2)(
-            partial(_quaternary_axis_reductions, target, target_axis)
-        )
-        original = partial(axis_reductions, False)
-        quadratic = partial(axis_reductions, True)
-        balanced = partial(_quaternary_vanish2_lifted, balanced=True)
-        dihedral = partial(_quaternary_vanish2_lifted, balanced=False)
-        attempts: List[Tuple[
-            Callable[[], Iterable[_AxisReduction]], Callable[["Coeff", Poly], Optional["Expr"]],
-        ]] = [
+        @lru_cache(maxsize=3)
+        def axis31_reductions(strategy):
+            return tuple(_match_axis31(target, target_axis, strategy))
+
+        balanced = partial(_match_axis22_lifted, balanced=True)
+        dihedral = partial(_match_axis22_lifted, balanced=False)
+        attempts: List[Tuple[str, Callable[["Coeff", Poly], Optional[Tuple]], Callable[..., Optional["Expr"]]]] = [
             # No multiplier
-            (original, _quaternary_dense_symmetric_vanish2_disc3),
-            (original, _quaternary_dense_symmetric_vanish2_disc22),
+            ("original", _match_axis22_disc3, _match_face211_disc3),
+            ("original", _match_axis22_disc22, _match_face211_disc22),
             # Q (degree 2)
-            (quadratic, _quaternary_dense_symmetric_vanish2_disc3),
-            (quadratic, _quaternary_dense_symmetric_vanish2_disc22),
+            ("quadratic", _match_axis22_disc3, _match_face211_disc3),
+            ("quadratic_axis22", _match_axis22_disc3, _match_face211_disc3),
+            ("quadratic", _match_axis22_disc22, _match_face211_disc22),
             # H (degree 4)
-            (original, balanced),
-            (original, dihedral),
+            ("original", balanced, _match_face211_lifted),
+            ("original", dihedral, _match_face211_lifted),
             # Q*H (degree 6)
-            (partial(_quaternary_axis_reductions_by_pairs, target, target_axis), balanced),
-            (quadratic, balanced),
-            (quadratic, dihedral),
+            ("quadratic_axis22", balanced, _match_face211_lifted),
+            ("quadratic", balanced, _match_face211_lifted),
+            ("quadratic", dihedral, _match_face211_lifted),
         ]
-        for reductions, solve in attempts:
-            for reduction in reductions():
-                residual = reduction.residual
-                solution = solve(residual, reduction.sym) if residual.rep else Add()
-                if solution is None:
-                    continue
-                proof = _assemble_axis_proof(reduction, solution)
-                if not use_e2:
-                    return proof
-                a, b, _, _ = coeff.gens
-                # Each unordered pair occurs four times in the full sum.
-                return proof / (coeff.symmetric_sum(a*b)/4)
+        for strategy, match_axis22, match_face211 in attempts:
+            lifted = strategy != "original"
+            for terms, residual, sym in axis31_reductions(strategy):
+                extraction_terms = terms if strategy == "quadratic_axis22" else ()
+                for remaining, margin, native in _extract_axis22_term(target, residual, sym, extraction_terms):
+                    solution: Optional["Expr"] = Add()
+                    if remaining.rep:
+                        axis22 = match_axis22(remaining, margin)
+                        if axis22 is None:
+                            continue
+                        solution = match_face211(*axis22)
+                        if solution is None:
+                            continue
+                    proof = native + _assemble_axis_proof(target, terms, solution, lifted)
+                    if not use_e2:
+                        return proof
+                    a, b, _, _ = coeff.gens
+                    # Each unordered pair occurs four times in the full sum.
+                    return proof / (coeff.symmetric_sum(a*b)/4)
 
 
-class _AxisReduction(NamedTuple):
-    """Represent `F = N + (G+R)/m`, with `m` equal to 1 or the quadratic lift.
-
-    The weighted squares in `terms` give `G`. The optional `pair_weight`
-    defines `N = Sym(pair_weight*(a-b)**2*(c-d)**2)`. The residual `R`
-    has the exact collision quotient `sym`.
-    """
-
-    lifted: bool
-    terms: Sequence[Tuple["PolyElement", "PolyElement"]]
-    residual: "Coeff"
-    sym: Poly
-    pair_weight: Optional["PolyElement"]
-
-
-def _prepare_axis_reduction(
-    coeff: "Coeff", terms, rest: "PolyElement", lifted: bool, pair_weight: Optional["PolyElement"] = None
-) -> Optional[_AxisReduction]:
-    """Return the reduction if the residual has an exact collision quotient."""
-    residual = coeff.from_rep(rest)
-    sym = _collision_margin(residual)
-    if sym is None:
-        return None
-    return _AxisReduction(lifted, terms, residual, sym, pair_weight)
-
-
-def _quaternary_axis_reductions(
-    coeff: "Coeff", axis: "PolyElement", lifted: bool
-) -> Tuple[_AxisReduction, ...]:
-    """Return the axis reduction of a form `F` with an empty original-degree term.
+def _match_axis31(coeff: "Coeff", axis: "PolyElement", strategy: str):
+    """Yield `(terms, residual, sym)` after matching `axis31`.
 
     The supplied `axis` is `F(a,1,1,1)/(a-1)**2` with nonnegative
     coefficients. Each correction `G` is the symmetric sum of the
@@ -566,21 +494,25 @@ def _quaternary_axis_reductions(
     zero along that axis, so the derivatives along each repeated
     variable also vanish. This gives the two squared factors in `sym`.
 
-    With `lifted=True`, match `Q*F`. Otherwise match `F`. A zero axis
-    needs only the unlifted reduction with `R = F`. Return an empty tuple
-    if the requested reduction is unavailable.
+    With the `original` strategy, match `F`. Both quadratic strategies
+    match `Q*F`. The `quadratic_axis22` strategy varies the distribution
+    of weights to enable different axis22 corrections. A zero axis
+    needs only the unlifted reduction with `R = F`.
     """
+    lifted = strategy != "original"
     if lifted and not axis:
-        return ()
-    terms = _quaternary_axis_squares(coeff, axis, lifted)
-    if terms is None:
-        return ()
-    rest = coeff.rep
-    if terms:
-        target = coeff.rep*_quadratic_axis_multiplier(coeff.ring) if lifted else coeff.rep
-        rest = target - _axis_squares_rep(coeff, terms)
-    reduction = _prepare_axis_reduction(coeff, terms, rest, lifted)
-    return (reduction,) if reduction is not None else ()
+        return
+    target = coeff.rep*_quadratic_axis_multiplier(coeff.ring) if lifted else coeff.rep
+    seen = set()
+    for policy in (('axis', 'inner', 'outer', 'middle') if strategy == "quadratic_axis22" else (None,)):
+        terms = _quaternary_axis_squares(coeff, axis, lifted, policy)
+        if terms is None or terms in seen:
+            continue
+        seen.add(terms)
+        residual = coeff.from_rep(target - _axis_squares_rep(coeff, terms))
+        margin = _collision_margin(residual)
+        if margin is not None:
+            yield terms, residual, margin
 
 
 def _quadratic_axis_multiplier(ring):
@@ -594,42 +526,34 @@ def _axis_squares_rep(coeff: "Coeff", terms) -> "PolyElement":
     return _sym_sum_rep(coeff, squares)
 
 
-def _assemble_axis_proof(reduction: _AxisReduction, residual_proof):
-    """Restore the axis squares and optional original-degree term to prove `F`."""
-    a, b, c, d = reduction.residual.gens
-    sy = reduction.residual.symmetric_sum
+def _assemble_axis_proof(coeff: "Coeff", terms, residual_proof, lifted: bool):
+    """Restore the axis squares and undo the quadratic multiplier if used."""
+    a, b, _, _ = coeff.gens
+    sy = coeff.symmetric_sum
     squares = []
-    for weight, kernel in reduction.terms:
+    for weight, kernel in terms:
         kernel_expr = kernel.as_expr()
-        if reduction.lifted:
+        if lifted:
             kernel_expr = kernel_expr.factor()
         squares.append(sy(weight.as_expr().together()*kernel_expr**2))
     proof = residual_proof + Add(*squares)
-    if reduction.lifted:
+    if lifted:
         proof /= sy((a-b)**2)/12
-    if reduction.pair_weight:
-        proof += sy(reduction.pair_weight.as_expr().together()*(a-b)**2*(c-d)**2)
     return proof
 
 
-def _quaternary_axis_reductions_by_pairs(
-    coeff: "Coeff", axis: "PolyElement"
-) -> Iterator[_AxisReduction]:
-    """Yield two-pair axis reductions of a symmetric form with `F(1,1,1,1)=0`.
+def _extract_axis22_term(coeff: "Coeff", residual: "Coeff", sym: Poly, terms):
+    """Try removing an original-degree term from the axis22 reference trace.
 
-    The supplied `axis` is `F(a,1,1,1)/(a-1)**2` with nonnegative
-    coefficients. Use it to construct a square sum `G` matching `Q*F`
-    on `(a,1,1,1)`, where `Q = sum((x-y)**2 for x<y)/3` over the six
-    variable pairs.
-
-    On `(x,x,z,z)`, the excess over the reference trace can be lifted at
-    the original degree by `Sym(P(a,b)*(a-b)**2*(c-d)**2)`. Its trace is
-    `16*P(x,z)*(x-z)**4`. Try this square before lifting the full residual.
-    Denote this original-degree term by N and the axis squares by G.
-    Each candidate yields the residual `Q*(F-N)-G`. The downstream
-    quartic lift proves this residual with
-    `H = Sym((a-b)**2*(c-d)**2)`. The two lifts share the denominator
-    `Q*H`. Here `Sym` sums all 24 permutations.
+    When paired quadratic `terms` are supplied, `residual` is `Q*F-G`
+    and `sym` is its exact collision quotient. The reference is the
+    two-pair trace of `sum(Sym(weight*(a-b)*(a-c)))`. If the excess of
+    `F(x,x,z,z)` over that trace is `16*P(x,z)*(x-z)**4` with nonnegative
+    coefficients in
+    `P`, yield `(residual-Q*N, margin, N)` for
+    `N = Sym(P(a,b)*(a-b)**2*(c-d)**2)`. The remaining two-pair trace
+    still has to be matched by the collision solver. Always also try
+    the unchanged residual with a zero original-degree term.
 
     Examples
     --------
@@ -642,38 +566,44 @@ def _quaternary_axis_reductions_by_pairs(
     => s((a6bc+3b2c2d4)(a-b)(a-c)+a2b2cd(a-b)2(c-d)2)
 
     => s(a4bc(a-b)(a-c)+a2b2(a-b)2(c-d)2)
+
+    => s(a4(a-b)(a-c)+a2(a-b)2(c-d)2)
     """
-    if not axis:
-        return
-    ring = coeff.ring
-    a, b, c, d = ring.gens
-    diff = ((a-b)*(c-d))**2
-    face = coeff.rep.evaluate([(c, coeff.domain.one), (d, coeff.domain.one)])
-    trace = _two_pair_trace(face, coeff.total_degree()).set_ring(ring)
-    multiplier = _quadratic_axis_multiplier(ring)
-    target = multiplier*coeff.rep
-    for terms, reference in _pair_axis_candidates(coeff, axis):
-        rest = target - _axis_squares_rep(coeff, terms)
-        pair, rem = (trace-reference).div(16*(a-b)**4)
-        pair_weights = (pair, None) if pair and not rem and _nonnegative_coeffs(coeff, pair.values()) else (None,)
-        for pair_weight in pair_weights:
-            residual = rest - multiplier*_sym_sum_rep(coeff, pair_weight*diff) if pair_weight else rest
-            reduction = _prepare_axis_reduction(coeff, terms, residual, lifted=True, pair_weight=pair_weight)
-            if reduction is not None:
-                yield reduction
+    if terms:
+        ring = coeff.ring
+        a, b, c, d = ring.gens
+        reference = ring.zero
+        for weight, _ in terms:
+            for (p, q, r, s), value in weight.items():
+                i, j = p+s, q+r
+                reference += (ring.term_new((i, j, 0, 0), value)
+                              + ring.term_new((j, i, 0, 0), value))
+        # Each orientation of the two equal pairs contributes four permutations.
+        reference *= 4*(a-b)**2
+        face = coeff.rep.evaluate([(c, coeff.domain.one), (d, coeff.domain.one)])
+        trace = _axis22_trace(face, coeff.total_degree()).set_ring(ring)
+        weight, rem = (trace-reference).div(16*(a-b)**4)
+        if weight and not rem and _nonnegative_coeffs(coeff, weight.values()):
+            native = _sym_sum_rep(coeff, weight*((a-b)*(c-d))**2)
+            remaining = residual.from_rep(residual.rep - _quadratic_axis_multiplier(ring)*native)
+            margin = _collision_margin(remaining)
+            if margin is not None:
+                u, v, z, t = coeff.gens
+                yield remaining, margin, coeff.symmetric_sum(weight.as_expr().together()*(u-v)**2*(z-t)**2)
+    yield residual, sym, Add()
 
 
 # Symmetric forms vanishing on (a,1,1,1)
 
 
-def _quaternary_dense_symmetric_vanish2_disc22(coeff: "Coeff", sym: Poly):
+def _match_axis22_disc22(coeff: "Coeff", sym: Poly):
     """
-    Solve a symmetric quaternary form `F` vanishing identically on `(a,1,1,1)`.
+    Match axis22 of a symmetric quaternary form `F` vanishing on axis31.
 
     The supplied `sym` is the exact quotient `F(1,1,c,d)/((c-1)*(d-1))**2`.
 
-    Work at the original degree. First represent `F` modulo the squared
-    four-variable Vandermonde as
+    Match axis22 at the original degree with a modular D4 lift. The
+    lifted block is represented modulo the squared Vandermonde as
     ```
     Σ (G(a,b,c,d)*(a-c)*(a-d)*(b-c)*(b-d))
     ```
@@ -686,8 +616,9 @@ def _quaternary_dense_symmetric_vanish2_disc22(coeff: "Coeff", sym: Poly):
     (d-a)*(d-c)*(b-a)*(b-c) + (c-a)*(c-d)*(b-a)*(b-d) = (a-b)**2*(c-d)**2
     ```
 
-    Certify the resulting weight `H` with the D4 solver, then check the
-    squared Vandermonde quotient. Both parts must have a certificate.
+    Return the axis22-zero remainder at scale 16, the face211 quotient,
+    the degree of the D4 weight, and its axis22 part. The face211 stage
+    certifies the sum of the two D4 weights.
 
     Examples
     --------
@@ -697,20 +628,48 @@ def _quaternary_dense_symmetric_vanish2_disc22(coeff: "Coeff", sym: Poly):
 
     => s(a2b3(a-b)2(c-d)2)
 
+    => s(b2d(a-b)4(c-d)2)
+
     => s(a6b4c2+a6b4cd-a6b3c3-a6b2c2d2+a5b5c2+a5b5cd-4a5b4c2d-2a5b3c3d+2a5b3c2d2-a4b4c4+2a4b4c3d+a4b4c2d2-a4b3c3d2+a3b3c3d3)
     """
-    a, b, c, d = coeff.gens
-    # F = SymmetricSum(D(a,b,c,d)*(a-c)*(a-d)*(b-c)*(b-d))/8 (mod discriminant)
-    lifted = _lift_sym_axis_to_D4(sym, (a, b), coeff.total_degree() - 4)
-    if lifted is None:
+    degree = coeff.total_degree() - 4
+    match = _match_axis22_d4(coeff, sym, degree)
+    if match is None:
         return None
-    # Use the canonical pair order for the coefficient vectors.
-    dih = coeff.from_poly(lifted, coeff.gens).rep
     ring = coeff.ring
+    a, b, c, d = ring.gens
+    modular_weight, quotient = match
+    weight = _disc22_weight(modular_weight)
+    block = _sym_sum_rep(coeff, weight*((a-b)*(c-d))**2)
+    return coeff.from_rep(16*coeff.rep - block), quotient, degree, weight
+
+
+def _match_axis22_d4(coeff: "Coeff", sym: Poly, degree: int):
+    """Return the modular D4 weight and the quotient left for face211."""
+    a, b, _, _ = coeff.ring.gens
+    u, v, _, _ = coeff.gens
+    lifted = _lift_axis22_to_D4(sym, (u, v), degree)
+    weight = coeff.from_poly(lifted, coeff.gens).rep
+    projection = weight.evaluate([(a, coeff.domain.one), (b, coeff.domain.one)])
+    quotient = _axis22_quotient(coeff.from_poly(sym).rep, projection)
+    if quotient is None:
+        return None
+    return weight, quotient
+
+
+def _disc22_weight(dih: "PolyElement") -> "PolyElement":
+    """Replace a D4 weight on the cross product by a weight on the pair square."""
+    ring = dih.ring
     dih_c = ring.from_dict({(r, n, m, s): v for (m, n, r, s), v in dih.items()})
     dih_d = ring.from_dict({(s, n, r, m): v for (m, n, r, s), v in dih.items()})
-    # F = SymmetricSum(D(a,b,c,d)*(a-b)**2*(c-d)**2)/16 (mod discriminant)
-    dih = dih_c + dih_d - dih
+    return dih_c + dih_d - dih
+
+
+def _match_face211_disc22(coeff: "Coeff", quotient: "PolyElement", degree: int, axis22_weight: "PolyElement"):
+    """Complete a disc22 lift on face211 and certify the combined D4 weight."""
+    ring = coeff.ring
+    face_weight = _disc22_weight(_lift_face211_to_D4(quotient, ring, degree))
+    dih = axis22_weight + face_weight
 
     # A negative boundary value rules out this weight before D4 factorization.
     for point in ((0, 1, 1, 1), (0, 2, 1, 1), (0, 1, 2, 2)):
@@ -724,82 +683,81 @@ def _quaternary_dense_symmetric_vanish2_disc22(coeff: "Coeff", sym: Poly):
         return None
 
     u, v, z, t = ring.gens
-    main_poly = _sym_sum_rep(coeff, dih*((u-v)*(z-t))**2)
-
-    remainder = _prove_discriminant_remainder(coeff.from_rep(coeff.rep*16 - main_poly))
+    face_block = _sym_sum_rep(coeff, face_weight*((u-v)*(z-t))**2)
+    remainder = _prove_discriminant_remainder(coeff.from_rep(coeff.rep - face_block))
     if remainder is None:
         return None
 
     SymmetricSum = coeff.symmetric_sum
+    a, b, c, d = coeff.gens
     main = Add(*(SymmetricSum(term*(a-b)**2*(c-d)**2) for term in Add.make_args(dih_sol)))
     return (main + remainder)/16
 
 
-def _quaternary_vanish2_lifted(coeff: "Coeff", sym: Poly, balanced: bool):
-    """Solve a symmetric quaternary form `F` vanishing identically on `(a,1,1,1)`.
+def _match_axis22_lifted(coeff: "Coeff", sym: Poly, balanced: bool):
+    """Match axis22 of a symmetric quaternary form `H*F` with `F` zero on axis31.
 
     The supplied `sym` is `F(1,1,c,d)/((c-1)*(d-1))**2`.
     Its homogenization is `S(x,y,z) = F(x,y,z,z)/((x-z)*(y-z))**2`.
 
-    With `balanced=True`, decompose `S(x,x,z)` in even powers of `x-z`.
-    Lift each binary weight by splitting both exponents between their
-    respective pairs. Subtracting this lift on the collision plane leaves
-    a multiple of `(x-y)**2`. Split the remaining powers of the repeated
-    variable between its two copies before checking the full discriminant
-    quotient. In this mode the quotient must have nonnegative coefficients.
-    With `balanced=False`, construct the two-pair weight by the modular D4
-    lift, solve it with the D4 solver, and allow recursion on the quotient.
-
-    Use the quartic multiplier `H = Sym((a-b)**2*(c-d)**2)`. With
-    `J = (a-c)*(b-c)*(a-d)*(b-d)`, subtract
-    `2*Sym(J**2*dih) + 4*Sym(J**2*(c-d)**2*alt)` from `H*F`, where
-    `dih` is the two-pair weight and `alt` lifts the remaining quotient.
-    On a collision plane only the permutations respecting the pairing
-    survive. The remaining polynomial is symmetric and vanishes on every
-    such plane, so each squared difference divides it.
+    With `balanced=True`, lift the even difference layers of `S(x,x,z)`
+    to a D4 weight. Otherwise use the modular D4 lift directly. With
+    `J = (a-c)*(b-c)*(a-d)*(b-d)` and `H = Sym((a-b)**2*(c-d)**2)`,
+    subtract `2*Sym(J**2*weight)` from `H*F`. Return this axis22-zero
+    remainder, the remaining face211 quotient, the degree of the D4
+    weight, and the weight with its optional balanced layers.
     """
     ring = coeff.ring
     a, b, c, d = ring.gens
-    margin = coeff.from_poly(sym).rep
-    x, y = margin.ring.gens
     degree = coeff.total_degree() - 4
-    layers = []
     if balanced:
-        binary = _symmetric_binary_squares(coeff, _two_pair_trace(margin, degree))
-        if binary is None:
+        margin = coeff.from_poly(sym).rep
+        match = _balanced_axis22_weight(coeff, _axis22_trace(margin, degree))
+        if match is None:
             return None
-        difference = ((a+b-c-d).quo_ground(2))**2
-        for weight in binary:
-            layers.append(sum(((_balanced_power(a,b,i)*_balanced_power(c,d,j)).mul_ground(v)
-                              for (i,j), v in weight.items()), ring.zero))
-        dih = sum((w*difference**i for i, w in enumerate(layers) if w), ring.zero)
+        weight, layers = match
+        projection = weight.evaluate([(a, coeff.domain.one), (b, coeff.domain.one)])
+        quotient = _axis22_quotient(margin, projection)
+        if quotient is None:
+            return None
     else:
-        lifted = _lift_sym_axis_to_D4_part1(sym, (coeff.gens[0], coeff.gens[1]), degree)
-        dih = coeff.from_poly(lifted, coeff.gens).rep
+        modular = _match_axis22_d4(coeff, sym, degree)
+        if modular is None:
+            return None
+        weight, quotient = modular
+        layers = None
 
-    projection = dih.evaluate([(a, coeff.domain.one), (b, coeff.domain.one)])
-    quotient, rem = (margin-projection).div((x-y)**2)
-    if rem or not _nonnegative_coeffs(coeff, quotient.values()):
+    cross = ((a-c)*(b-c)*(a-d)*(b-d))**2
+    multiplier = _sym_sum_rep(coeff, ((a-b)*(c-d))**2)
+    remainder = coeff.rep*multiplier - 2*_sym_sum_rep(coeff, cross*weight)
+    return coeff.from_rep(remainder), quotient, degree, weight, layers
+
+
+def _match_face211_lifted(coeff: "Coeff", quotient: "PolyElement", degree: int, weight: "PolyElement", layers):
+    """Complete a quartic lift by filling the face211 quotient and proving the remainder."""
+    if not _nonnegative_coeffs(coeff, quotient.values()):
         return None
-    if not balanced:
+    u, v, z, t = coeff.gens
+    if layers is None:
         from .solver import _structural_sos_4vars_dihedral
-        dih_sol = _structural_sos_4vars_dihedral(coeff.from_rep(dih))
+        dih_sol = _structural_sos_4vars_dihedral(coeff.from_rep(weight))
         if dih_sol is None:
             return None
         dih_terms = list(Add.make_args(dih_sol))
+    else:
+        dih_terms = [w.as_expr().together()*((u+v-z-t)/2)**(2*i) for i, w in enumerate(layers) if w]
+
+    ring = coeff.ring
+    a, b, c, d = ring.gens
     alt = _lift_binary_face(quotient.items(), ring, degree-2, swap_pairs=True)
     cross = ((a-c)*(b-c)*(a-d)*(b-d))**2
-    main = _sym_sum_rep(coeff, cross*(4*(c-d)**2*alt + 2*dih))
-    multiplier = _sym_sum_rep(coeff, ((a-b)*(c-d))**2)
+    face_block = 4*_sym_sum_rep(coeff, cross*(c-d)**2*alt)
     remainder = _prove_discriminant_remainder(
-        coeff.from_rep(coeff.rep*multiplier-main), coefficients_only=balanced
+        coeff.from_rep(coeff.rep-face_block), coefficients_only=layers is not None
     )
     if remainder is None:
         return None
 
-    u, v, z, t = coeff.gens
-    if balanced:
-        dih_terms = [w.as_expr().together()*((u+v-z-t)/2)**(2*i) for i, w in enumerate(layers) if w]
     sy = coeff.symmetric_sum
     cross_expr = ((u-z)*(v-z)*(u-t)*(v-t))**2
     main_expr = 2*Add(*(sy(cross_expr*term) for term in dih_terms))
@@ -807,26 +765,42 @@ def _quaternary_vanish2_lifted(coeff: "Coeff", sym: Poly, balanced: bool):
     return (main_expr + remainder)/sy((u-v)**2*(z-t)**2)
 
 
-def _quaternary_dense_symmetric_vanish2_disc3(coeff: "Coeff", sym: Poly):
-    """Solve a symmetric quaternary form `F` vanishing identically on `(a,1,1,1)`.
+def _balanced_axis22_weight(coeff: "Coeff", trace: "PolyElement"):
+    """Lift a symmetric binary trace to a D4 weight on `(x,x,z,z)`.
 
-    The supplied `sym` is `F(1,1,c,d)/((c-1)*(d-1))**2`. This method
-    requires a nonzero `sym` and a three-variable symmetric weight after
-    removing the two-pair contribution. Both contributions are lifted
-    at the original degree.
+    Split each binary square layer between the two variable pairs.
+    Return the lifted polynomial and its weights in increasing powers of
+    the squared difference of pair averages.
+    """
+    binary = _symmetric_binary_squares(coeff, trace)
+    if binary is None:
+        return None
+    ring = coeff.ring
+    a, b, c, d = ring.gens
+    difference = ((a+b-c-d).quo_ground(2))**2
+    layers = [
+        sum(((_balanced_power(a,b,i)*_balanced_power(c,d,j)).mul_ground(value)
+             for (i,j), value in weight.items()), ring.zero)
+        for weight in binary
+    ]
+    return sum((w*difference**i for i, w in enumerate(layers) if w), ring.zero), layers
+
+
+def _match_axis22_disc3(coeff: "Coeff", sym: Poly):
+    """Match axis22 of a symmetric quaternary form `F` vanishing on axis31.
+
+    The supplied `sym` is `F(1,1,c,d)/((c-1)*(d-1))**2`. Subtract
+    an axis22 correction at the degree of `F`. Return the axis22-zero
+    remainder, its face211 quotient with any common monomial factored
+    out, the quotient's degree, the common monomial and the axis22 proof
+    without that monomial.
 
     Let `S(x,y,z) = F(x,y,z,z)/((x-z)*(y-z))**2` and `T(x,z) = S(x,x,z)`.
     With `Y = ((a-b)*(c-d))**2`, the restriction of `Sym(Y*T(a,b))/16`,
     divided by the same factors, is `(T(x,z)+T(y,z))/2`. Subtracting this
-    leaves a multiple of `(x-y)**2`. If its quotient is `z**k*W(x,y,z)`
-    with symmetric `W` of nonnegative coefficients, lift it by
-    `Sym(d**k*W(a,b,c)*((a-b)*(a-c)*(b-c))**2)/12`.
-    The two-pair weight must also admit a decomposition in even powers of
-    `x-z` with nonnegative coefficient weights. When `F(a,a,1,1)=0`
-    identically, `T=0` and the two-pair contribution vanishes.
-
-    The remaining symmetric polynomial vanishes on every collision plane,
-    so the square of the four-variable Vandermonde divides it.
+    leaves a multiple of `(x-y)**2`. The weight must admit a decomposition
+    in even powers of `x-z` with nonnegative coefficient weights.
+    When `F(a,a,1,1)=0` identically, `T=0` and the correction is zero.
 
     Examples
     --------
@@ -834,66 +808,86 @@ def _quaternary_dense_symmetric_vanish2_disc3(coeff: "Coeff", sym: Poly):
 
     => s(a2b2(a-b)4(c-d)2+d3(a+b+c)(a-b)2(a-c)2(b-c)2)
     """
-    if sym.is_zero:
-        return None
-
     margin = coeff.from_poly(sym).rep
     ring = margin.ring
-    x, y = ring.gens
     degree = coeff.total_degree() - 4
+    if not margin:
+        return coeff, margin, degree-2, coeff.ring.one, Add()
+
     # Keep common powers spread across all four variables in the lift.
     common = min(min(i, j, (degree - i - j)//2) for i, j in margin)
     if common:
         margin = ring.from_dict({(i - common, j - common): v for (i, j), v in margin.items()})
         degree -= 4*common
 
-    pair = _two_pair_trace(margin, degree)
-    projection = (ring.from_dict({(i, 0): v for (i,j), v in pair.items()})
-                  + ring.from_dict({(0, i): v for (i,j), v in pair.items()})).quo_ground(2)
-    triple, rem = (margin - projection).div((x-y)**2)
-    if rem:
+    trace = _axis22_trace(margin, degree)
+    layers = _symmetric_binary_squares(coeff, trace)
+    if layers is None:
         return None
-
+    projection = (ring.from_dict({(i, 0): v for (i,j), v in trace.items()})
+                  + ring.from_dict({(0, i): v for (i,j), v in trace.items()})).quo_ground(2)
+    quotient = _axis22_quotient(margin, projection)
+    if quotient is None:
+        return None
     ring4 = coeff.ring
     a, b, c, d = ring4.gens
-    triple_weight = ring4.zero
-    if triple:
-        if not _nonnegative_coeffs(coeff, triple.values()):
-            return None
-        # A symmetric W has the same minimum exponent in x, y and z.
-        power = min(degree-2-i-j for i, j in triple) - min(i for i, _ in triple)
-        if power < 0:
-            return None
-        weights = {(i, j, degree-2-i-j-power, power): v for (i, j), v in triple.items()}
-        if any(weights.get((k, j, i, s)) != v for (i, j, k, s), v in weights.items()):
-            return None
-        triple_weight = ring4.from_dict(weights).quo_ground(12)
-
-    pair_layers = _symmetric_binary_squares(coeff, pair)
-    if pair_layers is None:
-        return None
-    pair_weight = ring4.from_dict({(i, j, 0, 0): v for (i, j), v in pair.items()}).quo_ground(16)
-    pair_diff = (a-b)*(c-d)
-    triple_diff = (a-b)*(a-c)*(b-c)
     common_weight = (a*b*c*d)**common
-    lifted = common_weight*(pair_weight*pair_diff**2 + triple_weight*triple_diff**2)
+    weight = ring4.from_dict({(i, j, 0, 0): v for (i, j), v in trace.items()}).quo_ground(16)
+    axis22_block = _sym_sum_rep(coeff, common_weight*weight*((a-b)*(c-d))**2)
+    remaining = coeff.from_rep(coeff.rep - axis22_block)
+    a, b, c, d = coeff.gens
+    replace = dict(zip(sym.gens, (a, b)))
+    axis22_proof = Add(*(
+        coeff.symmetric_sum(weight.as_expr().xreplace(replace)*(a-b)**(2*i+2)*(c-d)**2)
+        for i, weight in enumerate(layers) if weight
+    )) / 16
+    return remaining, quotient, degree-2, common_weight, axis22_proof
+
+
+def _match_face211_disc3(
+    coeff: "Coeff", quotient: "PolyElement", degree: int, common_weight: "PolyElement", axis22_proof: "Expr"
+):
+    """Fill face211 of an axis22-zero form using the three-variable discriminant."""
+    triple_weight = _face211_disc3_weight(coeff, quotient, degree)
+    if triple_weight is None:
+        return None
+    a, b, c, d = coeff.ring.gens
+    triple_diff = (a-b)*(a-c)*(b-c)
+    triple_block = _sym_sum_rep(coeff, common_weight*triple_weight*triple_diff**2)
     remainder = _prove_discriminant_remainder(
-        coeff.from_rep(coeff.rep - _sym_sum_rep(coeff, lifted))
+        coeff.from_rep(coeff.rep - triple_block)
     )
     if remainder is None:
         return None
 
     a, b, c, d = coeff.gens
-    replace = dict(zip(sym.gens, (a, b)))
-    pair_sol = Add(*(
-        coeff.symmetric_sum(weight.as_expr().xreplace(replace)*(a-b)**(2*i+2)*(c-d)**2)
-        for i, weight in enumerate(pair_layers) if weight
-    )) / 16
     scale, triple_weight = triple_weight.primitive()
     triple_sol = coeff.to_sympy(scale) * coeff.symmetric_sum(
         triple_weight.as_expr().together()*(a-b)**2*(a-c)**2*(b-c)**2
     )
-    return remainder + common_weight.as_expr()*Add(pair_sol, triple_sol)
+    return remainder + common_weight.as_expr()*Add(axis22_proof, triple_sol)
+
+
+def _face211_disc3_weight(coeff: "Coeff", quotient: "PolyElement", degree: int) -> Optional["PolyElement"]:
+    """Lift a binary quotient to a three-variable symmetric weight times a power.
+
+    Homogenize the quotient to `degree` using a third variable `z`.
+    If it has the form `z**k*W(x,y,z)` for a nonnegative integer `k`
+    and a symmetric `W` with nonnegative coefficients, return
+    `d**k*W(a,b,c)/12` for use with the three-variable discriminant.
+    """
+    if not quotient:
+        return coeff.ring.zero
+    if not _nonnegative_coeffs(coeff, quotient.values()):
+        return None
+    # A symmetric W has the same minimum exponent in x, y and z.
+    power = min(degree-i-j for i, j in quotient) - min(i for i, _ in quotient)
+    if power < 0:
+        return None
+    weights = {(i, j, degree-i-j-power, power): v for (i, j), v in quotient.items()}
+    if any(weights.get((k, j, i, s)) != v for (i, j, k, s), v in weights.items()):
+        return None
+    return coeff.ring.from_dict(weights).quo_ground(12)
 
 
 def _prove_discriminant_remainder(coeff: "Coeff", *, coefficients_only=False) -> Optional["Expr"]:
