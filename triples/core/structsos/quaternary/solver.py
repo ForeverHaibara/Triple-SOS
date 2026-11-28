@@ -150,10 +150,16 @@ def _structural_sos_4vars_dihedral(
         return CyclicSum(reduced.as_expr().together(), poly.gens, dih)
 
 
-    const, factors = poly.factor_list()
-
+    # Homogeneity lets us factor with one fewer generator. Restore the
+    # powers of that generator lost on dehomogenizing.
+    last = poly.gens[-1]
+    last_power = min(m[-1] for m in coeff.rep)
+    const, factors = poly.eval(last, 1).factor_list()
     if const < 0:
         return None
+    factors = [(factor.homogenize(last), mul) for factor, mul in factors]
+    if last_power:
+        factors.append((coeff.from_rep(coeff.ring.gens[-1]).as_poly(), last_power))
 
     # Call the general dihedral solver
     factor_sols = [const]

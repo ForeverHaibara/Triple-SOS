@@ -1,6 +1,6 @@
 from functools import lru_cache, partial
-from itertools import combinations
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+from itertools import combinations, combinations_with_replacement, zip_longest
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from sympy import Add, Mul, Poly
 from sympy.combinatorics import Permutation, PermutationGroup
@@ -31,6 +31,33 @@ def _nonnegative_coeffs(coeff, values):
         return all(coeff.prove_implicit(v) for v in values)
     except TypeError:
         return False
+
+
+def _min_negative_coeff_blend(left: "PolyElement", right: "PolyElement"):
+    """Minimize the negative coefficient mass of `(1-t)*left+t*right` on `0 <= t <= 1`.
+
+    The inputs belong to the same rational polynomial ring. Each
+    coefficient's negative part is convex and piecewise linear in `t`.
+    Sweep their zero crossings to return the first minimizing scale.
+    """
+    domain = left.ring.domain
+    slope = domain.zero
+    crossings = []
+    for monomial in left.keys() | right.keys():
+        u = left.get(monomial, domain.zero)
+        v = right.get(monomial, domain.zero)
+        change = v-u
+        if u < 0 or (u == 0 and v < 0):
+            slope -= change
+        if u*v < 0:
+            crossings.append((u/(-change), abs(change)))
+    if slope >= 0:
+        return domain.zero
+    for scale, jump in sorted(crossings):
+        slope += jump
+        if slope >= 0:
+            return scale
+    return domain.one
 
 
 def _sym_sum_poly(poly: Poly) -> Poly:
@@ -137,7 +164,9 @@ def _lift_binary_face(terms, ring, degree: int, *, swap_pairs=False) -> "PolyEle
     return ring.from_dict(weights)
 
 
-def _symmetric_binary_squares(coeff: "Coeff", poly: "PolyElement") -> Optional[List["PolyElement"]]:
+def _symmetric_binary_squares(
+    coeff: "Coeff", poly: "PolyElement", *, split=False, max_power: Optional[int] = None
+) -> Optional[List["PolyElement"]]:
     """Decompose a symmetric homogeneous binary polynomial into weighted squares.
 
     Return weights `[w_0, w_1, ...]` such that
@@ -149,7 +178,15 @@ def _symmetric_binary_squares(coeff: "Coeff", poly: "PolyElement") -> Optional[L
     At degree `2*k`, use `(a*b)**k` to match the value at `(1,1)`.
     At degree `2*k+1`, use `(a*b)**k*(a+b)/2`. The residual is divisible
     by `(a-b)**2`. Repeat until the quotient has nonnegative coefficients
-    or a negative diagonal value prevents this decomposition.
+    or a negative diagonal value prevents this decomposition. With
+    `split=True`, center the first layer even for nonnegative coefficients.
+    `max_power` bounds the largest index of a layer. With one step left,
+    use the minimum feasible last weight given the layers already chosen.
+
+    Centering a nonnegative coefficient weight this way leaves a
+    nonnegative coefficient quotient. For each monomial pair this follows
+    from factoring the difference of powers, so the recursion succeeds
+    whenever a decomposition into these layers exists over an ordered field.
 
     >>> from sympy.abc import a, b
     >>> from triples.utils.expressions import Coeff
@@ -162,13 +199,20 @@ def _symmetric_binary_squares(coeff: "Coeff", poly: "PolyElement") -> Optional[L
     diff = (a-b)**2
     terms = []
     while poly:
-        if _nonnegative_coeffs(coeff, poly.values()):
+        if not split and _nonnegative_coeffs(coeff, poly.values()):
             terms.append(poly)
             break
+        if len(terms) == max_power:
+            return None
+        degree = sum(next(iter(poly)))
+        if not split and len(terms) + 1 == max_power:
+            tail = _minimum_binary_square_tail(coeff, poly, degree, diff)
+            return terms + tail if tail is not None else None
+        split = False
         diagonal = sum(poly.values(), ring.domain.zero)
         if not _nonnegative_coeffs(coeff, (diagonal,)):
             return None
-        k, odd = divmod(sum(next(iter(poly))), 2)
+        k, odd = divmod(degree, 2)
         weight = ring.term_new((k, k), diagonal)
         if odd:
             weight = (weight*(a+b)).quo_ground(2)
@@ -177,6 +221,58 @@ def _symmetric_binary_squares(coeff: "Coeff", poly: "PolyElement") -> Optional[L
             return None
         terms.append(weight)
     return terms
+
+
+def _minimum_binary_square_tail(
+    coeff: "Coeff", poly: "PolyElement", degree: int, diff: "PolyElement"
+) -> Optional[List["PolyElement"]]:
+    """Find the last two weights `[w, p]` with `poly = w + diff*p`.
+
+    The input is homogeneous and symmetric, and `diff` is the square of
+    the difference of its variables. Require nonnegative coefficients in
+    both weights. For an ordered domain, choose the smallest `p` in
+    coefficientwise order.
+    If the degree is `n`, twice cumulatively sum the coefficients in
+    increasing powers of `x`, starting with a zero at index -1 and
+    ending at index `n-1`. Subtract the greatest convex minorant of
+    these sums. The difference is the coefficient sequence of `P`,
+    since multiplication by `(x-z)**2` takes a second difference.
+    Return `None` if the signs cannot be proved.
+    """
+    if degree < 2:
+        return None
+
+    ring = poly.ring
+    zero = ring.domain.zero
+    prefix = integral = zero
+    sums = []
+    hull = [(-1, zero)]
+    for i in range(degree):
+        prefix += poly.get((i, degree-i), zero)
+        integral += prefix
+        sums.append(integral)
+        while len(hull) >= 2:
+            j, left = hull[-2]
+            k, right = hull[-1]
+            turn = (right-left)*(i-k) - (integral-right)*(k-j)
+            if not _nonnegative_coeffs(coeff, (turn,)):
+                break
+            hull.pop()
+        hull.append((i, integral))
+
+    terms: Dict[Tuple[int, ...], "DomainElement"] = {}
+    for (j, left), (k, right) in zip(hull, hull[1:]):
+        slope = (right-left)/(k-j)
+        for i in range(j+1, k):
+            value = sums[i] - left - slope*(i-j)
+            if value:
+                terms[(i, degree-2-i)] = value
+
+    part = ring.from_dict(terms)
+    weight = poly - diff*part
+    if _nonnegative_coeffs(coeff, part.values()) and _nonnegative_coeffs(coeff, weight.values()):
+        return [weight, part]
+    return None
 
 
 def _lift_axis22_to_D4(
@@ -280,9 +376,10 @@ def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool, 
     Each squared difference of the three products is a permutation of
     `(a-b)**2*(c-d)**2`, which vanishes on the axis.
 
-    With a two-pair `policy` in the quadratic lift, change the distribution
-    of spare powers among `b,c,d` and average kernels only over variables
-    with equal exponents.
+    With a nondefault `policy` in the quadratic lift, change the
+    distribution of spare powers among `b,c,d` and average kernels only
+    over variables with equal exponents. All policies have the same
+    axis31 restriction.
 
     The solver sets `A(a) = F(a,1,1,1)/(a-1)**2` to match either `F` or
     `Q*F`, where `Q(a,1,1,1) = (a-1)**2`. For degree five and
@@ -375,6 +472,9 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
     finally `face211` on `(x,y,z,z)`. Each face211 method receives a
     remainder with zero axis22 trace. The last remainder is divisible
     by the squared Vandermonde.
+    Axis22 chooses its correction from the actual remainder. It can
+    split the trace into even difference layers and compare their lifts
+    on face211.
 
     Try `F` and then `e2*F` with the same sequence of reductions and
     double-vanishing solvers, where `e2(a,1,1,1) = 3*(a+1)`. For each
@@ -436,83 +536,71 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
             e2 = sum((u*v for u, v in combinations(ring.gens, 2)), ring.zero)
             target = coeff.from_rep(coeff.rep*e2)
 
-        @lru_cache(maxsize=3)
-        def axis31_reductions(strategy):
-            return tuple(_match_axis31(target, target_axis, strategy))
+        @lru_cache(maxsize=2)
+        def axis31_reductions(lifted):
+            return tuple(_match_axis31(target, target_axis, lifted))
 
         balanced = partial(_match_axis22_lifted, balanced=True)
         dihedral = partial(_match_axis22_lifted, balanced=False)
-        attempts: List[Tuple[str, Callable[["Coeff", Poly], Optional[Tuple]], Callable[..., Optional["Expr"]]]] = [
+        attempts: List[Tuple[bool, Callable[["Coeff", Poly], Optional[Tuple]], Callable[..., Optional["Expr"]]]] = [
             # No multiplier
-            ("original", _match_axis22_disc3, _match_face211_disc3),
-            ("original", _match_axis22_disc22, _match_face211_disc22),
+            (False, _match_axis22_disc3, _match_face211_disc3),
+            (False, _match_axis22_disc22, _match_face211_disc22),
             # Q (degree 2)
-            ("quadratic", _match_axis22_disc3, _match_face211_disc3),
-            ("quadratic_axis22", _match_axis22_disc3, _match_face211_disc3),
-            ("quadratic", _match_axis22_disc22, _match_face211_disc22),
+            (True, _match_axis22_disc3, _match_face211_disc3),
+            (True, _match_axis22_disc22, _match_face211_disc22),
             # H (degree 4)
-            ("original", balanced, _match_face211_lifted),
-            ("original", dihedral, _match_face211_lifted),
+            (False, balanced, _match_face211_lifted),
+            (False, dihedral, _match_face211_lifted),
             # Q*H (degree 6)
-            ("quadratic_axis22", balanced, _match_face211_lifted),
-            ("quadratic", balanced, _match_face211_lifted),
-            ("quadratic", dihedral, _match_face211_lifted),
+            (True, balanced, _match_face211_lifted),
+            (True, dihedral, _match_face211_lifted),
         ]
-        for strategy, match_axis22, match_face211 in attempts:
-            lifted = strategy != "original"
-            for terms, residual, sym in axis31_reductions(strategy):
-                extraction_terms = terms if strategy == "quadratic_axis22" else ()
-                for remaining, margin, native in _extract_axis22_term(target, residual, sym, extraction_terms):
-                    solution: Optional["Expr"] = Add()
-                    if remaining.rep:
-                        axis22 = match_axis22(remaining, margin)
-                        if axis22 is None:
-                            continue
-                        solution = match_face211(*axis22)
-                        if solution is None:
-                            continue
-                    proof = native + _assemble_axis_proof(target, terms, solution, lifted)
-                    if not use_e2:
-                        return proof
-                    a, b, _, _ = coeff.gens
-                    # Each unordered pair occurs four times in the full sum.
-                    return proof / (coeff.symmetric_sum(a*b)/4)
+        for lifted, match_axis22, match_face211 in attempts:
+            for residual, prove_axis31 in axis31_reductions(lifted):
+                for face_state, prove_axis22 in _axis22_candidates(residual, match_axis22):
+                    face211_proof = match_face211(*face_state) if face_state else Add()
+                    if face211_proof is None:
+                        continue
+                    proof: "Expr" = Add(prove_axis31(), prove_axis22(), face211_proof)
+                    a, b, _, _ = target.gens
+                    if lifted:
+                        proof /= target.symmetric_sum((a-b)**2)/12
+                    if use_e2:
+                        proof /= target.symmetric_sum(a*b)/4
+                    return proof
 
 
-def _match_axis31(coeff: "Coeff", axis: "PolyElement", strategy: str):
-    """Yield `(terms, residual, sym)` after matching `axis31`.
+def _match_axis31(coeff: "Coeff", axis: "PolyElement", lifted: bool):
+    """Yield a residual and a callback to build its axis31 correction.
 
     The supplied `axis` is `F(a,1,1,1)/(a-1)**2` with nonnegative
-    coefficients. Each correction `G` is the symmetric sum of the
-    weighted squares in `terms`. It matches `F` or `Q*F` on `(a,1,1,1)`,
+    coefficients. Each correction `G` is a symmetric sum of weighted
+    squares. It matches `F` or `Q*F` on `(a,1,1,1)`,
     where `Q = sum((x-y)**2 for x<y)/3` and `Q(a,1,1,1) = (a-1)**2`.
-    The residual `R` is the corresponding target minus `G`, and `sym`
-    is `R(1,1,c,d)/((c-1)*(d-1))**2`.
+    The residual `R` is the corresponding target minus `G`.
 
     A symmetric homogeneous residual vanishing on `(a,b,b,b)` has equal
     partial derivatives in the three repeated variables. Their sum is
     zero along that axis, so the derivatives along each repeated
-    variable also vanish. This gives the two squared factors in `sym`.
+    variable also vanish. This gives the two squared factors in
+    the restriction `R(1,1,c,d)`.
 
-    With the `original` strategy, match `F`. Both quadratic strategies
-    match `Q*F`. The `quadratic_axis22` strategy varies the distribution
-    of weights to enable different axis22 corrections. A zero axis
-    needs only the unlifted reduction with `R = F`.
+    Try the axis weight distributions in the same order for both targets.
+    The unlifted construction gives the same correction for every
+    policy. A zero axis needs only the unlifted reduction with `R = F`.
     """
-    lifted = strategy != "original"
     if lifted and not axis:
         return
     target = coeff.rep*_quadratic_axis_multiplier(coeff.ring) if lifted else coeff.rep
     seen = set()
-    for policy in (('axis', 'inner', 'outer', 'middle') if strategy == "quadratic_axis22" else (None,)):
+    for policy in (None, 'axis', 'inner', 'outer', 'middle'):
         terms = _quaternary_axis_squares(coeff, axis, lifted, policy)
         if terms is None or terms in seen:
             continue
         seen.add(terms)
         residual = coeff.from_rep(target - _axis_squares_rep(coeff, terms))
-        margin = _collision_margin(residual)
-        if margin is not None:
-            yield terms, residual, margin
+        yield residual, partial(_axis31_proof, coeff, terms, lifted)
 
 
 def _quadratic_axis_multiplier(ring):
@@ -526,9 +614,8 @@ def _axis_squares_rep(coeff: "Coeff", terms) -> "PolyElement":
     return _sym_sum_rep(coeff, squares)
 
 
-def _assemble_axis_proof(coeff: "Coeff", terms, residual_proof, lifted: bool):
-    """Restore the axis squares and undo the quadratic multiplier if used."""
-    a, b, _, _ = coeff.gens
+def _axis31_proof(coeff: "Coeff", terms, lifted: bool) -> "Expr":
+    """Build the axis31 correction as a sum of symmetric weighted squares."""
     sy = coeff.symmetric_sum
     squares = []
     for weight, kernel in terms:
@@ -536,24 +623,34 @@ def _assemble_axis_proof(coeff: "Coeff", terms, residual_proof, lifted: bool):
         if lifted:
             kernel_expr = kernel_expr.factor()
         squares.append(sy(weight.as_expr().together()*kernel_expr**2))
-    proof = residual_proof + Add(*squares)
-    if lifted:
-        proof /= sy((a-b)**2)/12
-    return proof
+    return Add(*squares)
 
 
-def _extract_axis22_term(coeff: "Coeff", residual: "Coeff", sym: Poly, terms):
-    """Try removing an original-degree term from the axis22 reference trace.
+def _balanced_difference(first, second, k):
+    """Return `(first*second)**(k//2) * ((first+second)/2)**(k%2)`.
 
-    When paired quadratic `terms` are supplied, `residual` is `Q*F-G`
-    and `sym` is its exact collision quotient. The reference is the
-    two-pair trace of `sum(Sym(weight*(a-b)*(a-c)))`. If the excess of
-    `F(x,x,z,z)` over that trace is `16*P(x,z)*(x-z)**4` with nonnegative
-    coefficients in
-    `P`, yield `(residual-Q*N, margin, N)` for
-    `N = Sym(P(a,b)*(a-b)**2*(c-d)**2)`. The remaining two-pair trace
-    still has to be matched by the collision solver. Always also try
-    the unchanged residual with a zero original-degree term.
+    For nonnegative inputs this is at most `((first+second)/2)**k`
+    by AM-GM, with equality when the inputs coincide.
+    """
+    product = (first*second)**(k//2)
+    return product*(first+second)/2 if k%2 else product
+
+
+def _axis22_candidates(coeff: "Coeff", match):
+    """Yield axis22-zero states for a symmetric form vanishing on axis31.
+
+    Try `match` on the collision quotient, then on residuals after
+    lifting the higher layers of the normalized trace
+    `T(x,z) = F(x,x,z,z)/(x-z)**4`. Yield each state with a callback
+    to build the correction subtracted before `match`.
+    An empty state needs no face211 proof.
+
+    Write `A=(a-b)**2`, `B=(c-d)**2` and `Y=A*B`. On `(x,x,z,z)` the
+    16 permutations with nonzero `Y` have `A=B=(x-z)**2`. Thus layer
+    `P_k*(x-z)**(2*k)` is matched by `Sym(Y*P_k(a,b)*K_k(A,B))/16`,
+    with `K_k` the balanced product of degree `k` in `A,B`. The matcher
+    handles the remaining `P_0`. A layer can instead use `(3*Q/4)**k`,
+    where `3*Q/4 = (A+B)/2 + (a+b-c-d)**2/4`.
 
     Examples
     --------
@@ -568,29 +665,188 @@ def _extract_axis22_term(coeff: "Coeff", residual: "Coeff", sym: Poly, terms):
     => s(a4bc(a-b)(a-c)+a2b2(a-b)2(c-d)2)
 
     => s(a4(a-b)(a-c)+a2(a-b)2(c-d)2)
+
+    => 1/12s((a-b)2)s(a(a-b)2(c-d)2)+s(d(a-b)2(a-c)2(b-c)2)
+
+    => s(2(a2+b2)2(a-b)2(c-d)2+(a+b)2(a-b)2(c-d)2((a-b)2+(c-d)2))
+
+    => s((a-b)2(c-d)2((a-b)2+(c-d)2)(a2b2+(a-b)2(c-d)2)+d3(a+b+c)(a-b)2(a-c)2(b-c)2)
+
+    => 1/12s((a-b)2)s(a2b2(a-b)2(c-d)2)+s((a-b)4(c-d)4((a-b)2+(c-d)2)+d3(a+b+c)(a-b)2(a-c)2(b-c)2)
     """
-    if terms:
-        ring = coeff.ring
-        a, b, c, d = ring.gens
-        reference = ring.zero
-        for weight, _ in terms:
-            for (p, q, r, s), value in weight.items():
-                i, j = p+s, q+r
-                reference += (ring.term_new((i, j, 0, 0), value)
-                              + ring.term_new((j, i, 0, 0), value))
-        # Each orientation of the two equal pairs contributes four permutations.
-        reference *= 4*(a-b)**2
-        face = coeff.rep.evaluate([(c, coeff.domain.one), (d, coeff.domain.one)])
-        trace = _axis22_trace(face, coeff.total_degree()).set_ring(ring)
-        weight, rem = (trace-reference).div(16*(a-b)**4)
-        if weight and not rem and _nonnegative_coeffs(coeff, weight.values()):
-            native = _sym_sum_rep(coeff, weight*((a-b)*(c-d))**2)
-            remaining = residual.from_rep(residual.rep - _quadratic_axis_multiplier(ring)*native)
-            margin = _collision_margin(remaining)
-            if margin is not None:
-                u, v, z, t = coeff.gens
-                yield remaining, margin, coeff.symmetric_sum(weight.as_expr().together()*(u-v)**2*(z-t)**2)
-    yield residual, sym, Add()
+    if not coeff.rep:
+        yield (), Add
+        return
+
+    sym = _collision_margin(coeff)
+    if sym is None:
+        return
+    state = match(coeff, sym)
+    if state is not None:
+        yield state, Add
+
+    margin = coeff.from_poly(sym).rep
+    ring = coeff.ring
+    a, b, c, d = ring.gens
+    first, second = (a-b)**2, (c-d)**2
+    q = _quadratic_axis_multiplier(ring).mul_ground(3).quo_ground(4)
+    for layers in _axis22_layer_splits(coeff, margin, coeff.total_degree() - 4):
+        weights = tuple(
+            (k, ring.from_dict({(i, j, 0, 0): v for (i, j), v in w.items()}).quo_ground(16))
+            for k, w in enumerate(layers, 1) if w
+        )
+        for quadratic_layers in _axis22_quadratic_choices(coeff, margin, layers):
+            weight = sum((w*(q**k if k in quadratic_layers else _balanced_difference(first, second, k))
+                          for k, w in weights), ring.zero)
+            block = _sym_sum_rep(coeff, first*second*weight)
+            remaining = coeff.from_rep(coeff.rep - block)
+            state = ()
+            if remaining.rep:
+                collision = _collision_margin(remaining)
+                if collision is None:
+                    continue
+                state = match(remaining, collision)
+            if state is not None:
+                yield state, partial(_axis22_layer_proof, coeff, weights, quadratic_layers)
+
+
+def _axis22_layer_proof(coeff: "Coeff", weights, quadratic_layers) -> "Expr":
+    """Build the correction for the selected difference kernel of each layer."""
+    a, b, c, d = coeff.gens
+    first, second = (a-b)**2, (c-d)**2
+    sy = coeff.symmetric_sum
+    q = sy(first)/16 if quadratic_layers else 1
+    terms = []
+    for k, weight in weights:
+        term = weight.as_expr().together()*first*second
+        if k in quadratic_layers:
+            terms.append(q**k*sy(term))
+        else:
+            terms.append(sy(term*_balanced_difference(first, second, k)))
+    return Add(*terms)
+
+
+def _axis22_quadratic_choices(coeff: "Coeff", margin: "PolyElement", layers: List["PolyElement"]):
+    """Yield sets of layers to lift with the normalized quadratic form.
+
+    With rational coefficients, evaluate the face margin at nonnegative
+    points after the balanced lift. At each point, upgrading a layer uses
+    a nonnegative amount of this margin, since on `face211` the normalized
+    quadratic is `(A+B)/2 + (x-y)**2/4` and dominates the balanced kernel.
+    A negative sampled remainder rules out the correction and all further
+    upgrades. The remaining margin must be nonnegative by continuity after
+    dividing by the two squared collision factors.
+
+    Try individual upgrades in order of their largest usage fraction.
+    With at most three eligible layers, try all feasible combinations.
+    With more, accumulate upgrades in that order while the samples allow
+    them. Each proposed correction is still checked by the solvers.
+    """
+    weights = [(k, w) for k, w in enumerate(layers, 1) if w]
+    usage: Dict[int, List[Any]] = {k: [] for k, _ in weights}
+    budget: List[Any] = []
+    zero = coeff.domain.zero
+    if coeff.is_rational:
+        points = tuple(map(coeff.domain.convert, range(4)))
+        for x, y in combinations_with_replacement(points, 2):
+            first, second = (x-1)**2, (y-1)**2
+            q = (first+second)/2 + (x-y)**2/4
+            available = margin.evaluate(list(zip(margin.ring.gens, (x, y))))
+            for k, weight in weights:
+                projection = sum((v*(x**i+y**i) for (i, _), v in weight.items()), zero)/2
+                balanced = _balanced_difference(first, second, k)
+                available -= projection*balanced
+                usage[k].append(projection*(q**k-balanced))
+            if available < 0:
+                return
+            budget.append(available)
+
+    yield ()
+    eligible = [k for k, cost in usage.items() if all(v <= b for v, b in zip(cost, budget))]
+    eligible.sort(key=lambda k: max((v/b for v, b in zip(usage[k], budget) if b), default=zero))
+    for k in eligible:
+        yield (k,)
+
+    if len(eligible) <= 3:
+        for size in range(2, len(eligible)+1):
+            for selected in combinations(eligible, size):
+                totals = map(sum, zip(*(usage[k] for k in selected)))
+                if all(v <= b for v, b in zip(totals, budget)):
+                    yield selected
+    else:
+        selected_layers = []
+        for k in eligible:
+            remaining = [b-v for b, v in zip(budget, usage[k])]
+            if all(v >= 0 for v in remaining):
+                budget = remaining
+                selected_layers.append(k)
+                if len(selected_layers) > 1:
+                    yield tuple(selected_layers)
+
+
+def _axis22_layer_splits(coeff: "Coeff", margin: "PolyElement", degree: int):
+    """Find layers of `T(x,z) = S(x,x,z)` for `margin = S(x,y,1)`.
+
+    The homogeneous form `S` has the given `degree`. Find nonnegative
+    coefficient weights `[P_1, P_2, ...]` such that
+    `T - sum(P_k*(x-z)**(2*k), k >= 1)` has nonnegative coefficients.
+
+    Try the recursively centered split and a split capped at the same
+    power, with the minimum feasible weight at that power. Use a cap of
+    one if centering produces no higher layer or cannot be certified.
+    For rational coefficients, compare their lifted face211 quotients and
+    also try the best convex blend of the two in that comparison.
+    """
+    if degree < 2:
+        return
+    trace = _axis22_trace(margin, degree)
+    if not trace:
+        return
+    centered = _symmetric_binary_squares(coeff, trace, split=True)
+    max_power = max(1, len(centered or ()) - 1)
+    bounded = _symmetric_binary_squares(coeff, trace, max_power=max_power)
+    splits = [bounded] if bounded is not None else []
+    if centered is not None and centered != bounded:
+        splits.append(centered)
+
+    if len(splits) == 2 and coeff.is_rational:
+        left, right = splits
+        lhs = _axis22_layer_quotient(margin, left)
+        rhs = _axis22_layer_quotient(margin, right)
+        if lhs is not None and rhs is not None:
+            scale = _min_negative_coeff_blend(lhs, rhs)
+            if 0 < scale < 1:
+                pairs = zip_longest(left[1:], right[1:], fillvalue=trace.ring.zero)
+                yield [u.mul_ground(1-scale) + v.mul_ground(scale) for u, v in pairs]
+            zero = coeff.domain.zero
+            left_cost = sum((-v for v in lhs.values() if v < 0), zero)
+            right_cost = sum((-v for v in rhs.values() if v < 0), zero)
+            if right_cost < left_cost:
+                splits.reverse()
+
+    for layers in splits:
+        if len(layers) > 1:
+            yield layers[1:]
+
+
+def _axis22_layer_quotient(margin: "PolyElement", layers: List["PolyElement"]) -> Optional["PolyElement"]:
+    """Subtract the normalized face211 projection of symmetric binary layers.
+
+    On `(x,y,z,z)`, the contributing pairings are `(x,z)|(y,z)`.
+    With `z=1`, a symmetric layer `P_k` projects to
+    `(P_k(x,1)+P_k(y,1))*K_k((x-1)**2,(y-1)**2)/2`, where `K_k`
+    is the balanced difference product. Divide the residual by
+    `(x-y)**2` and return `None` if the division is inexact.
+    """
+    ring = margin.ring
+    x, y = ring.gens
+    first, second = (x-1)**2, (y-1)**2
+    projection = ring.zero
+    for k, weight in enumerate(layers):
+        px = ring.from_dict({(i, 0): v for (i, _), v in weight.items()})
+        py = ring.from_dict({(0, i): v for (i, _), v in weight.items()})
+        projection += (px+py).quo_ground(2)*_balanced_difference(first, second, k)
+    return _axis22_quotient(margin, projection)
 
 
 # Symmetric forms vanishing on (a,1,1,1)
@@ -677,15 +933,16 @@ def _match_face211_disc22(coeff: "Coeff", quotient: "PolyElement", degree: int, 
         if coeff.to_sympy(value).is_negative:
             return None
 
-    from .solver import _structural_sos_4vars_dihedral
-    dih_sol = _structural_sos_4vars_dihedral(coeff.from_rep(dih).as_poly())
-    if dih_sol is None:
-        return None
-
+    # Check the lower-degree remainder before factoring the D4 weight.
     u, v, z, t = ring.gens
     face_block = _sym_sum_rep(coeff, face_weight*((u-v)*(z-t))**2)
     remainder = _prove_discriminant_remainder(coeff.from_rep(coeff.rep - face_block))
     if remainder is None:
+        return None
+
+    from .solver import _structural_sos_4vars_dihedral
+    dih_sol = _structural_sos_4vars_dihedral(coeff.from_rep(dih).as_poly())
+    if dih_sol is None:
         return None
 
     SymmetricSum = coeff.symmetric_sum
