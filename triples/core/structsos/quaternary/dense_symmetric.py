@@ -1,5 +1,5 @@
 from functools import lru_cache, partial
-from itertools import combinations, combinations_with_replacement, zip_longest
+from itertools import combinations, combinations_with_replacement, product, zip_longest
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from sympy import Add, Mul, Poly
@@ -636,6 +636,11 @@ def _balanced_difference(first, second, k):
     return product*(first+second)/2 if k%2 else product
 
 
+def _axis22_difference(first, second, q, k, power):
+    """Return `q**power` times the balanced difference kernel of degree `k-power`."""
+    return q**power * _balanced_difference(first, second, k-power)
+
+
 def _axis22_candidates(coeff: "Coeff", match):
     """Yield axis22-zero states for a symmetric form vanishing on axis31.
 
@@ -649,8 +654,9 @@ def _axis22_candidates(coeff: "Coeff", match):
     16 permutations with nonzero `Y` have `A=B=(x-z)**2`. Thus layer
     `P_k*(x-z)**(2*k)` is matched by `Sym(Y*P_k(a,b)*K_k(A,B))/16`,
     with `K_k` the balanced product of degree `k` in `A,B`. The matcher
-    handles the remaining `P_0`. A layer can instead use `(3*Q/4)**k`,
-    where `3*Q/4 = (A+B)/2 + (a+b-c-d)**2/4`.
+    handles the remaining `P_0`. More generally, a layer can use
+    `q**m*K_(k-m)` for `0 <= m <= k`, where
+    `q = 3*Q/4 = (A+B)/2 + (a+b-c-d)**2/4`.
 
     Examples
     --------
@@ -673,6 +679,8 @@ def _axis22_candidates(coeff: "Coeff", match):
     => s((a-b)2(c-d)2((a-b)2+(c-d)2)(a2b2+(a-b)2(c-d)2)+d3(a+b+c)(a-b)2(a-c)2(b-c)2)
 
     => 1/12s((a-b)2)s(a2b2(a-b)2(c-d)2)+s((a-b)4(c-d)4((a-b)2+(c-d)2)+d3(a+b+c)(a-b)2(a-c)2(b-c)2)
+
+    => 1/32s((a-b)2)s((a-b)2(c-d)2((a-b)2+(c-d)2))+1/4s(d2(a-b)2(a-c)2(b-c)2)
     """
     if not coeff.rep:
         yield (), Add
@@ -690,14 +698,18 @@ def _axis22_candidates(coeff: "Coeff", match):
     a, b, c, d = ring.gens
     first, second = (a-b)**2, (c-d)**2
     q = _quadratic_axis_multiplier(ring).mul_ground(3).quo_ground(4)
+
+    @lru_cache(maxsize=None)
+    def kernel(k, power):
+        return _axis22_difference(first, second, q, k, power)
+
     for layers in _axis22_layer_splits(coeff, margin, coeff.total_degree() - 4):
         weights = tuple(
             (k, ring.from_dict({(i, j, 0, 0): v for (i, j), v in w.items()}).quo_ground(16))
             for k, w in enumerate(layers, 1) if w
         )
-        for quadratic_layers in _axis22_quadratic_choices(coeff, margin, layers):
-            weight = sum((w*(q**k if k in quadratic_layers else _balanced_difference(first, second, k))
-                          for k, w in weights), ring.zero)
+        for powers in _axis22_quadratic_choices(coeff, margin, layers):
+            weight = sum((w*kernel(k, power) for (k, w), power in zip(weights, powers)), ring.zero)
             block = _sym_sum_rep(coeff, first*second*weight)
             remaining = coeff.from_rep(coeff.rep - block)
             state = ()
@@ -707,43 +719,44 @@ def _axis22_candidates(coeff: "Coeff", match):
                     continue
                 state = match(remaining, collision)
             if state is not None:
-                yield state, partial(_axis22_layer_proof, coeff, weights, quadratic_layers)
+                yield state, partial(_axis22_layer_proof, coeff, weights, powers)
 
 
-def _axis22_layer_proof(coeff: "Coeff", weights, quadratic_layers) -> "Expr":
-    """Build the correction for the selected difference kernel of each layer."""
+def _axis22_layer_proof(coeff: "Coeff", weights, powers) -> "Expr":
+    """Build the correction with the selected quadratic power at each layer."""
     a, b, c, d = coeff.gens
     first, second = (a-b)**2, (c-d)**2
     sy = coeff.symmetric_sum
-    q = sy(first)/16 if quadratic_layers else 1
-    terms = []
-    for k, weight in weights:
-        term = weight.as_expr().together()*first*second
-        if k in quadratic_layers:
-            terms.append(q**k*sy(term))
-        else:
-            terms.append(sy(term*_balanced_difference(first, second, k)))
-    return Add(*terms)
+    q = sy(first)/16 if any(powers) else 1
+    return Add(*(
+        q**power * sy(weight.as_expr().together()*first*second*_balanced_difference(first, second, k-power))
+        for (k, weight), power in zip(weights, powers)
+    ))
 
 
 def _axis22_quadratic_choices(coeff: "Coeff", margin: "PolyElement", layers: List["PolyElement"]):
-    """Yield sets of layers to lift with the normalized quadratic form.
+    """Yield the quadratic powers for the nonzero layers, in layer order.
 
-    With rational coefficients, evaluate the face margin at nonnegative
-    points after the balanced lift. At each point, upgrading a layer uses
-    a nonnegative amount of this margin, since on `face211` the normalized
-    quadratic is `(A+B)/2 + (x-y)**2/4` and dominates the balanced kernel.
-    A negative sampled remainder rules out the correction and all further
-    upgrades. The remaining margin must be nonnegative by continuity after
-    dividing by the two squared collision factors.
+    The input `margin` is the restriction to `(x,y,1,1)` divided by
+    `((x-1)*(y-1))**2`. The entry `layers[k-1]` is the coefficient
+    weight of `(x-z)**(2*k)` on axis22.
 
-    Try individual upgrades in order of their largest usage fraction.
-    With at most three eligible layers, try all feasible combinations.
-    With more, accumulate upgrades in that order while the samples allow
-    them. Each proposed correction is still checked by the solvers.
+    Let `M=(A+B)/2`, `V=A*B` and `C=q-M`. A unit increase in the
+    quadratic power replaces `K_r` by `q*K_(r-1)`. The difference is
+    `V**j*C` for `r=2*j+1` and `V**(j-1)*((A-B)**2/4+M*C)` for
+    `r=2*j`. Both are nonnegative and zero on axis22.
+
+    With rational coefficients, evaluate the normalized face remainder
+    at nonnegative points, where `C=(x-y)**2/4` for the contributing
+    pairings on `(x,y,1,1)`. Cut each layer's chain at the first power
+    that exceeds the margin left by the balanced lift at any point.
+    The combined usage also has to fit at each point. Rank by the largest
+    used fraction of that margin. Try every choice if the product of the
+    clipped chains has at most 16 elements. For a larger product, try
+    single-layer changes and then increase the combined powers in rounds.
     """
     weights = [(k, w) for k, w in enumerate(layers, 1) if w]
-    usage: Dict[int, List[Any]] = {k: [] for k, _ in weights}
+    usage: List[List[List[Any]]] = [[[] for _ in range(k+1)] for k, _ in weights]
     budget: List[Any] = []
     zero = coeff.domain.zero
     if coeff.is_rational:
@@ -752,36 +765,78 @@ def _axis22_quadratic_choices(coeff: "Coeff", margin: "PolyElement", layers: Lis
             first, second = (x-1)**2, (y-1)**2
             q = (first+second)/2 + (x-y)**2/4
             available = margin.evaluate(list(zip(margin.ring.gens, (x, y))))
+            projections = []
             for k, weight in weights:
                 projection = sum((v*(x**i+y**i) for (i, _), v in weight.items()), zero)/2
                 balanced = _balanced_difference(first, second, k)
+                projections.append((projection, balanced))
                 available -= projection*balanced
-                usage[k].append(projection*(q**k-balanced))
             if available < 0:
                 return
             budget.append(available)
+            for (k, _), (projection, balanced), costs in zip(weights, projections, usage):
+                for power, values in enumerate(costs):
+                    extra = projection*(_axis22_difference(first, second, q, k, power)-balanced)
+                    if extra > available:
+                        del costs[power:]
+                        break
+                    values.append(extra)
 
-    yield ()
-    eligible = [k for k, cost in usage.items() if all(v <= b for v, b in zip(cost, budget))]
-    eligible.sort(key=lambda k: max((v/b for v, b in zip(usage[k], budget) if b), default=zero))
-    for k in eligible:
-        yield (k,)
+    def score(powers):
+        ratio = zero
+        totals = map(sum, zip(*(costs[m] for costs, m in zip(usage, powers))))
+        for used, available in zip(totals, budget):
+            if used > available:
+                return None
+            if available:
+                ratio = max(ratio, used/available)
+        return ratio
 
-    if len(eligible) <= 3:
-        for size in range(2, len(eligible)+1):
-            for selected in combinations(eligible, size):
-                totals = map(sum, zip(*(usage[k] for k in selected)))
-                if all(v <= b for v, b in zip(totals, budget)):
-                    yield selected
-    else:
-        selected_layers = []
-        for k in eligible:
-            remaining = [b-v for b, v in zip(budget, usage[k])]
-            if all(v >= 0 for v in remaining):
-                budget = remaining
-                selected_layers.append(k)
-                if len(selected_layers) > 1:
-                    yield tuple(selected_layers)
+    counts = [len(costs) for costs in usage]
+    size = 1
+    for count in counts:
+        size *= count
+    if size <= 16:
+        choices = []
+        for powers in product(*(range(count) for count in counts)):
+            cost = score(powers)
+            if cost is not None:
+                choices.append((cost, sum(powers), powers))
+        for _, _, powers in sorted(choices):
+            yield powers
+        return
+
+    base = (0,)*len(counts)
+    yield base
+    singles, first_steps = [], []
+    for i, count in enumerate(counts):
+        for power in range(1, count):
+            powers = base[:i] + (power,) + base[i+1:]
+            # Each single-layer choice already fits the sampled budget.
+            cost = score(powers)
+            singles.append((cost, power, powers))
+            if power == 1:
+                first_steps.append((cost, i))
+    for _, _, powers in sorted(singles):
+        yield powers
+
+    if len(first_steps) < 2:
+        return
+    order = [i for _, i in sorted(first_steps)]
+    combined = list(base)
+    used_layers = 0
+    for power in range(1, max(counts)):
+        for i in order:
+            if power >= counts[i] or combined[i] != power-1:
+                continue
+            combined[i] = power
+            if score(combined) is None:
+                # Later increases only use more budget.
+                combined[i] -= 1
+                continue
+            used_layers += power == 1
+            if used_layers > 1:
+                yield tuple(combined)
 
 
 def _axis22_layer_splits(coeff: "Coeff", margin: "PolyElement", degree: int):
