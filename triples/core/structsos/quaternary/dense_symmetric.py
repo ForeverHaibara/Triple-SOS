@@ -11,7 +11,7 @@ from ....utils.expressions import CyclicSum
 from ....utils.monomials import arraylize_sp, invarraylize, poly_reduce_by_symmetry
 
 if TYPE_CHECKING:
-    from typing import Callable, Iterator
+    from typing import Callable, Iterator, Sequence
 
     from sympy import Expr, Symbol
     from sympy.polys.domains.domainelement import DomainElement
@@ -74,21 +74,22 @@ def _sym_sum_rep(coeff: "Coeff", poly: "PolyElement") -> "PolyElement":
     return coeff.from_poly(invarraylize(vector, source.gens, degree=source.total_degree(), sym=True)).rep
 
 
-def _collision_margin(coeff: "Coeff") -> Optional["PolyElement"]:
+def _face211(poly: "PolyElement") -> Optional["PolyElement"]:
     """Divide the restriction of a four-variable polynomial by two squared factors.
 
-    For the polynomial `F(a,b,c,d)` represented by `coeff`, return
+    For the polynomial `F(a,b,c,d)`, return
     `F(1,1,c,d)/((c-1)*(d-1))**2` in the ring of the last two generators.
     Return `None` if the division has a remainder.
 
     For a symmetric homogeneous form the division is exact if and only if
     `F(a,1,1,1)` vanishes identically.
     """
-    a, b, _, _ = coeff.ring.gens
-    restricted = coeff.rep.evaluate([(a, coeff.domain.one), (b, coeff.domain.one)])
+    a, b, _, _ = poly.ring.gens
+    one = poly.ring.domain.one
+    restricted = poly.evaluate([(a, one), (b, one)])
     x, y = restricted.ring.gens
-    margin, rem = restricted.div(((x-1)*(y-1))**2)
-    return None if rem else margin
+    face, rem = restricted.div(((x-1)*(y-1))**2)
+    return None if rem else face
 
 
 def _axis22_trace(face: "PolyElement", degree: int) -> "PolyElement":
@@ -337,12 +338,14 @@ def _lift_face211_to_D4(quotient: "PolyElement", ring, degree: int) -> "PolyElem
     return correction + swapped
 
 
-def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool, policy=None):
+def _axis31_squares(
+    coeff: "Coeff", axis: "PolyElement", lifted: bool, policy: Optional[str] = None
+) -> Optional[Tuple[Tuple["PolyElement", "PolyElement"], ...]]:
     """Construct weighted squares with a prescribed restriction to `(a,1,1,1)`.
 
     Let `degree = deg(coeff)`, where `coeff` also supplies the four-variable
     ring. The univariate polynomial `axis = A(a)` has degree at most `degree-2`
-    and nonnegative coefficients. Return pairs `(weight, kernel)` such that
+    and nonnegative coefficients. Return a tuple of `(weight, kernel)` pairs such that
     `G = sum(Sym(weight*kernel**2))`, with `Sym` the full permutation sum,
     satisfies one of the following conditions.
 
@@ -380,9 +383,9 @@ def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool, 
     >>> from triples.utils.expressions import Coeff
     >>> coeff = Coeff(Poly(a**5, a, b, c, d))
     >>> axis = Coeff(Poly(a**3, a)).rep
-    >>> _quaternary_axis_squares(coeff, axis, lifted=False) is None
+    >>> _axis31_squares(coeff, axis, lifted=False) is None
     True
-    >>> (weight, kernel), = _quaternary_axis_squares(coeff, axis, lifted=True)
+    >>> (weight, kernel), = _axis31_squares(coeff, axis, lifted=True)
     >>> correction = coeff.from_rep(_sym_sum_rep(coeff, weight * kernel**2)).as_poly()
     >>> correction.eval(b, 1).eval(c, 1).eval(d, 1).as_expr() == (a**3*(a-1)**4).expand()
     True
@@ -550,8 +553,8 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
         # Keep the solver combinations outside the loop over axis31 residuals.
         for lifted, prove_axis22 in attempts:
             for axis31_residual, prove_axis31 in axis31_reductions(lifted):
-                for residual, margin, prove_correction in _axis22_candidates(axis31_residual):
-                    remainder = prove_axis22(residual, margin) if residual.rep else Add()
+                for residual, face, prove_correction in _axis22_candidates(axis31_residual):
+                    remainder = prove_axis22(residual, face) if residual.rep else Add()
                     if remainder is None:
                         continue
                     proof: "Expr" = Add(prove_axis31(), prove_correction(), remainder)
@@ -563,7 +566,7 @@ def _quaternary_dense_symmetric_vr(coeff: "Coeff", real=True):
                     return proof
 
 
-def _match_axis31(coeff: "Coeff", axis: "PolyElement", lifted: bool):
+def _match_axis31(coeff: "Coeff", axis: "PolyElement", lifted: bool) -> "Iterator[Tuple[Coeff, Callable[[], Expr]]]":
     """Yield a residual and a callback to build its axis31 correction.
 
     The supplied `axis` is `F(a,1,1,1)/(a-1)**2` with nonnegative
@@ -587,13 +590,24 @@ def _match_axis31(coeff: "Coeff", axis: "PolyElement", lifted: bool):
     target = coeff.rep*_quadratic_axis_multiplier(coeff.ring) if lifted else coeff.rep
     seen = set()
     for policy in (None, 'axis', 'inner', 'outer', 'middle'):
-        terms = _quaternary_axis_squares(coeff, axis, lifted, policy)
+        terms = _axis31_squares(coeff, axis, lifted, policy)
         if terms is None or terms in seen:
             continue
         seen.add(terms)
         squares = sum((weight*kernel**2 for weight, kernel in terms), coeff.ring.zero)
         residual = coeff.from_rep(target - _sym_sum_rep(coeff, squares))
-        yield residual, partial(_axis31_proof, coeff, terms, lifted)
+
+        def prove(terms=terms) -> "Expr":
+            sy = coeff.symmetric_sum
+            summands = []
+            for weight, kernel in terms:
+                kernel_expr = kernel.as_expr()
+                if lifted:
+                    kernel_expr = kernel_expr.factor()
+                summands.append(sy(weight.as_expr().together()*kernel_expr**2))
+            return Add(*summands)
+
+        yield residual, prove
 
 
 def _quadratic_axis_multiplier(ring):
@@ -601,25 +615,13 @@ def _quadratic_axis_multiplier(ring):
     return sum(((u-v)**2 for u, v in combinations(ring.gens, 2)), ring.zero).quo_ground(3)
 
 
-def _axis31_proof(coeff: "Coeff", terms, lifted: bool) -> "Expr":
-    """Build the axis31 correction as a sum of symmetric weighted squares."""
-    sy = coeff.symmetric_sum
-    squares = []
-    for weight, kernel in terms:
-        kernel_expr = kernel.as_expr()
-        if lifted:
-            kernel_expr = kernel_expr.factor()
-        squares.append(sy(weight.as_expr().together()*kernel_expr**2))
-    return Add(*squares)
-
-
 def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Callable[[], Expr]]]":
     """Yield the input form, then residuals after lifting higher axis22 layers.
 
-    Yield `(residual, margin, prove_correction)`. The input equals the
-    residual plus the correction, and `margin` is the collision quotient
-    of the residual. The selected axis22 and face211 construction handles
-    the remaining trace.
+    The input vanishes on axis31. Yield `(residual, face, prove)`, where
+    `face` is the normalized binary restriction of the residual. The
+    residual plus the correction equals the input. The selected axis22
+    and face211 construction handles the remaining trace.
 
     Write `A=(a-b)**2`, `B=(c-d)**2` and `Y=A*B`. On `(x,x,z,z)` the
     16 permutations with nonzero `Y` have `A=B=(x-z)**2`. Thus layer
@@ -653,11 +655,11 @@ def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Ca
 
     => 1/32s((a-b)2)s((a-b)2(c-d)2((a-b)2+(c-d)2))+1/4s(d2(a-b)2(a-c)2(b-c)2)
     """
-    margin = _collision_margin(coeff)
-    if margin is None:
+    face = _face211(coeff.rep)
+    if face is None:
         return
-    yield coeff, margin, Add
-    if not margin:
+    yield coeff, face, Add
+    if not face:
         return
 
     ring = coeff.ring
@@ -669,37 +671,39 @@ def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Ca
     def kernel(k, power):
         return q**power * _balanced_power(first, second, k-power)
 
-    for layers in _axis22_layer_splits(coeff, margin, coeff.total_degree() - 4):
+    for layers in _axis22_layer_splits(coeff, face, coeff.total_degree() - 4):
         weights = tuple(
             (k, ring.from_dict({(i, j, 0, 0): v for (i, j), v in layer.items()}).quo_ground(16))
             for k, layer in enumerate(layers, 1) if layer
         )
-        for powers in _axis22_quadratic_choices(coeff, margin, layers):
+        for powers in _axis22_powers(coeff, face, layers):
             terms = tuple((k, weight, power) for (k, weight), power in zip(weights, powers))
             lifted_weight = sum((weight*kernel(k, power) for k, weight, power in terms), ring.zero)
             block = _sym_sum_rep(coeff, first*second*lifted_weight)
             remaining = coeff.from_rep(coeff.rep - block)
-            collision = _collision_margin(remaining)
-            if collision is not None:
-                yield remaining, collision, partial(_axis22_layer_proof, coeff, terms)
+            remaining_face = _face211(remaining.rep)
+            if remaining_face is None:
+                continue
+
+            def prove(terms=terms) -> "Expr":
+                a, b, c, d = coeff.gens
+                first, second = (a-b)**2, (c-d)**2
+                sy = coeff.symmetric_sum
+                q = sy(first)/16
+                return Add(*(
+                    q**power * sy(weight.as_expr().together()*first*second*_balanced_power(first, second, k-power))
+                    for k, weight, power in terms
+                ))
+
+            yield remaining, remaining_face, prove
 
 
-def _axis22_layer_proof(coeff: "Coeff", terms: Tuple[Tuple[int, "PolyElement", int], ...]) -> "Expr":
-    """Build the correction with the selected quadratic power at each layer."""
-    a, b, c, d = coeff.gens
-    first, second = (a-b)**2, (c-d)**2
-    sy = coeff.symmetric_sum
-    q = sy(first)/16
-    return Add(*(
-        q**power * sy(weight.as_expr().together()*first*second*_balanced_power(first, second, k-power))
-        for k, weight, power in terms
-    ))
-
-
-def _axis22_quadratic_choices(coeff: "Coeff", margin: "PolyElement", layers: List["PolyElement"]):
+def _axis22_powers(
+    coeff: "Coeff", face: "PolyElement", layers: "Sequence[PolyElement]"
+) -> "Iterator[Tuple[int, ...]]":
     """Yield the quadratic powers for the nonzero layers, in layer order.
 
-    The input `margin` is the restriction to `(x,y,1,1)` divided by
+    The input `face` is the restriction to `(x,y,1,1)` divided by
     `((x-1)*(y-1))**2`. The entry `layers[k-1]` is the coefficient
     weight of `(x-z)**(2*k)` on axis22.
 
@@ -726,7 +730,7 @@ def _axis22_quadratic_choices(coeff: "Coeff", margin: "PolyElement", layers: Lis
         for x, y in combinations_with_replacement(points, 2):
             first, second = (x-1)**2, (y-1)**2
             q = (first+second)/2 + (x-y)**2/4
-            available = margin.evaluate(list(zip(margin.ring.gens, (x, y))))
+            available = face.evaluate(list(zip(face.ring.gens, (x, y))))
             projections = []
             for k, weight in weights:
                 projection = sum((v*(x**i+y**i) for (i, _), v in weight.items()), zero)/2
