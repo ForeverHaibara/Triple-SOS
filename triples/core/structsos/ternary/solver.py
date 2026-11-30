@@ -17,7 +17,7 @@ from .acyclic import structsos_acyclic_sparse
 
 from .acute import structsos_acute
 
-from ..nvars.linear import structsos_nvars_linear
+from ..nary.linear import structsos_nary_linear
 from ..utils import PolynomialNonpositiveError, PolynomialUnsolvableError, structsos_extract_factors
 from ...preprocess.signs import sign_sos
 from ....sdp.arithmetic import rep_matrix_from_dict, permute_matrix_rows
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 
 SOLVERS = {
-    1: structsos_nvars_linear,
+    1: structsos_nary_linear,
     2: structsos_quadratic,
     3: structsos_cubic,
     4: structsos_quartic,
@@ -44,7 +44,7 @@ SOLVERS = {
 }
 
 SOLVERS_ACYCLIC = {
-    1: structsos_nvars_linear,
+    1: structsos_nary_linear,
     2: structsos_acyclic_quadratic,
     3: structsos_acyclic_cubic,
     4: structsos_acyclic_quartic

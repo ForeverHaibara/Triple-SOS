@@ -1,8 +1,8 @@
 from typing import TYPE_CHECKING, Dict, Optional, Union
 
-from .linear import structsos_nvars_linear
-from .quadratic import structsos_nvars_quadratic
-from .quartic import structsos_nvars_quartic_symmetric
+from .linear import structsos_nary_linear
+from .quadratic import structsos_nary_quadratic
+from .quartic import structsos_nary_quartic_symmetric
 from ..utils import structsos_extract_factors
 from ...preprocess.signs import sign_sos
 from ....utils.expressions import Coeff
@@ -13,17 +13,17 @@ if TYPE_CHECKING:
     from ...problem import InequalityProblem
 
 SOLVERS = {
-    1: structsos_nvars_linear,
-    2: structsos_nvars_quadratic,
+    1: structsos_nary_linear,
+    2: structsos_nary_quadratic,
 }
 
 SOLVERS_SYMMETRIC = {
     **SOLVERS,
-    4: structsos_nvars_quartic_symmetric,
+    4: structsos_nary_quartic_symmetric,
 }
 
 @structsos_extract_factors
-def _structural_sos_nvars_symmetric(
+def _structural_sos_nary_symmetric(
     coeff: Union["Poly", Coeff, Dict],
     real: int = 1
 ):
@@ -43,7 +43,7 @@ def _structural_sos_nvars_symmetric(
         return solver(coeff, real=real)
 
 @structsos_extract_factors
-def _structural_sos_nvars_general(
+def _structural_sos_nary_general(
     coeff: Union["Poly", Coeff, Dict],
     real: int = 1
 ) -> Optional["Expr"]:
@@ -58,7 +58,7 @@ def _structural_sos_nvars_general(
         return solver(coeff, real=real)
 
 
-def structural_sos_nvars(
+def structural_sos_nary(
     problem: "InequalityProblem"
 ) -> Optional["Expr"]:
     """
@@ -67,7 +67,7 @@ def structural_sos_nvars(
     poly: "Poly" = problem.expr
 
     if not poly.is_homogeneous: # should not happen
-        raise ValueError("structural_sos_nvars only supports homogeneous polynomials.")
+        raise ValueError("structural_sos_nary only supports homogeneous polynomials.")
 
     signs = problem.get_symbol_signs()
     is_pos = lambda x: (x is not None) and x >= 0
@@ -81,9 +81,9 @@ def structural_sos_nvars(
     solution = None
     func = None
     if coeff.is_symmetric():
-        func = _structural_sos_nvars_symmetric
+        func = _structural_sos_nary_symmetric
     else:
-        func = _structural_sos_nvars_general
+        func = _structural_sos_nary_general
 
     solution = func(coeff, real = 1)
 

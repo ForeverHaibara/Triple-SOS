@@ -9,8 +9,8 @@ from .dense_symmetric import quaternary_dense_dihedral, quaternary_dense_symmetr
 from .quartic import quaternary_quartic
 from .quartic_symmetric import quaternary_quartic_symmetric
 from .quintic import quaternary_quintic_symmetric
-from ..nvars.linear import structsos_nvars_linear
-from ..nvars.quadratic import structsos_nvars_quadratic
+from ..nary.linear import structsos_nary_linear
+from ..nary.quadratic import structsos_nary_quadratic
 
 from ..utils import PolynomialNonpositiveError, PolynomialUnsolvableError, structsos_extract_factors
 from ...preprocess.signs import sign_sos
@@ -24,22 +24,22 @@ if TYPE_CHECKING:
 
 
 SOLVERS_CYCLIC = {
-    1: structsos_nvars_linear,
-    2: structsos_nvars_quadratic,
+    1: structsos_nary_linear,
+    2: structsos_nary_quadratic,
     4: quaternary_quartic,
 }
 
 SOLVERS_SYMMETRIC = {
-    1: structsos_nvars_linear,
-    2: structsos_nvars_quadratic,
+    1: structsos_nary_linear,
+    2: structsos_nary_quadratic,
     3: quaternary_cubic_symmetric,
     4: quaternary_quartic_symmetric,
     5: quaternary_quintic_symmetric,
 }
 
 SOLVERS_SYMMETRIC_NONHOM = {
-    1: structsos_nvars_linear,
-    2: structsos_nvars_quadratic,
+    1: structsos_nary_linear,
+    2: structsos_nary_quadratic,
     3: _quaternary_cubic_partial_symmetric,
 }
 
@@ -131,7 +131,7 @@ def _structural_sos_4vars_dihedral(
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
     if coeff.total_degree() <= 2:
-        sol = structsos_nvars_quadratic(coeff)
+        sol = structsos_nary_quadratic(coeff)
         if sol is not None:
             return sol
 
