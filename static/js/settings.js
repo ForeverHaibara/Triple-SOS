@@ -89,6 +89,16 @@ var settingsDefinition = {children: {
         name: "SOS Configs",
         id: "sos-configs",
         children: {
+            findRoots: {
+                name: "Find Roots",
+                description: "Search for approximate roots during preprocessing and SOS requests.",
+                type: "checkbox",
+                defaultValue: true,
+                settingPath: "sos.findRoots",
+                onChange: enabled => {
+                    if (!enabled) document.getElementById('rootsinfo').textContent = '';
+                }
+            },
             timeLimit: {
                 name: "Time Limit",
                 description: "Set the time limit for SOS solving in seconds. This will also be limited by the backend.",
@@ -599,6 +609,7 @@ function setupEventListenersRecursive(definition) {
                         element.addEventListener('change', function() {
                             var value = this.checked;
                             updateSetting(definition.settingPath, value);
+                            definition.onChange?.(value);
                             
                             // Sync with original checkbox if specified
                             if (definition.originalCheckboxId) {
