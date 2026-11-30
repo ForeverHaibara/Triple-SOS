@@ -62,16 +62,18 @@ def _min_negative_coeff_blend(left: "PolyElement", right: "PolyElement"):
     return domain.one
 
 
-def _sym_sum_rep(coeff: "Coeff", poly: "PolyElement") -> "PolyElement":
-    """Sum a homogeneous polynomial over all permutations in the ring of `coeff`.
+def _sym_sum_rep(poly: "PolyElement") -> "PolyElement":
+    """Sum a homogeneous polynomial over all permutations in its ring.
 
     Count every permutation, including those that fix the input.
     """
     if not poly:
         return poly
-    source = coeff.from_rep(poly).as_poly()
-    vector = arraylize_sp(source, expand_cyc=True, sym=True)
-    return coeff.from_poly(invarraylize(vector, source.gens, degree=source.total_degree(), sym=True)).rep
+    ring = poly.ring
+    degree = max(map(sum, poly))
+    vector = arraylize_sp(poly, expand_cyc=True, sym=True)
+    result = invarraylize(vector, list(ring.symbols), degree=degree, sym=True)
+    return ring.from_dict(result.set_domain(ring.domain).rep.to_dict())
 
 
 def _face211(poly: "PolyElement") -> Optional["PolyElement"]:
@@ -339,13 +341,13 @@ def _lift_face211_to_D4(quotient: "PolyElement", ring, degree: int) -> "PolyElem
 
 
 def _axis31_squares(
-    coeff: "Coeff", axis: "PolyElement", lifted: bool, policy: Optional[str] = None
+    axis: "PolyElement", ring: "PolyRing", degree: int, lifted: bool, policy: Optional[str] = None
 ) -> Optional[Tuple[Tuple["PolyElement", "PolyElement"], ...]]:
     """Construct weighted squares with a prescribed restriction to `(a,1,1,1)`.
 
-    Let `degree = deg(coeff)`, where `coeff` also supplies the four-variable
-    ring. The univariate polynomial `axis = A(a)` has degree at most `degree-2`
-    and nonnegative coefficients. Return a tuple of `(weight, kernel)` pairs such that
+    The univariate polynomial `axis = A(a)` has degree at most `degree-2`
+    and nonnegative coefficients. Return a tuple of `(weight, kernel)` pairs
+    in the four-variable `ring` such that
     `G = sum(Sym(weight*kernel**2))`, with `Sym` the full permutation sum,
     satisfies one of the following conditions.
 
@@ -353,7 +355,7 @@ def _axis31_squares(
       Return `None` if some monomial cannot be lifted by this construction.
     - `lifted=True` gives degree `degree+2` and `G(a,1,1,1) = (a-1)**4*A(a)`.
 
-    For a monomial `a**m`, write `n = deg(coeff)-2-m`. The lift at the
+    For a monomial `a**m`, write `n = degree-2-m`. The lift at the
     original degree uses a weight `(a*b)**t * c**r * d**s`
     and the square of `(a-b)*L_k`. In `L_k`, subtract `c**k` from `a**k + b**k`
     when c carries an extra power, and use the average of `c**k` and `d**k`
@@ -383,25 +385,23 @@ def _axis31_squares(
     >>> from triples.utils.expressions import Coeff
     >>> coeff = Coeff(Poly(a**5, a, b, c, d))
     >>> axis = Coeff(Poly(a**3, a)).rep
-    >>> _axis31_squares(coeff, axis, lifted=False) is None
+    >>> _axis31_squares(axis, coeff.ring, 5, lifted=False) is None
     True
-    >>> (weight, kernel), = _axis31_squares(coeff, axis, lifted=True)
-    >>> correction = coeff.from_rep(_sym_sum_rep(coeff, weight * kernel**2)).as_poly()
+    >>> (weight, kernel), = _axis31_squares(axis, coeff.ring, 5, lifted=True)
+    >>> correction = coeff.from_rep(_sym_sum_rep(weight * kernel**2)).as_poly()
     >>> correction.eval(b, 1).eval(c, 1).eval(d, 1).as_expr() == (a**3*(a-1)**4).expand()
     True
     """
-    ring = coeff.ring
     a, b, c, d = ring.gens
-    degree = coeff.total_degree() - 2
     if lifted:
         ab, ac, ad = a-b, a-c, a-d
         product = ab*ac
         mean = (product + ab*ad + ac*ad).quo_ground(3)
         mean_b = (ab*(ac+ad)).quo_ground(2)
         mean_c = (ac*(ab+ad)).quo_ground(2)
-    weights: Dict["PolyElement", Dict[Tuple[int, int, int, int], "DomainElement"]] = {}
+    weights: Dict["PolyElement", Dict[Tuple[int, ...], "DomainElement"]] = {}
     for (m,), value in axis.terms():
-        n = degree - m
+        n = degree - 2 - m
         if lifted:
             t, j = divmod(n, 3)
             q, r, s = t + (j >= 1), t + (j == 2), t
@@ -587,15 +587,21 @@ def _match_axis31(coeff: "Coeff", axis: "PolyElement", lifted: bool) -> "Iterato
     """
     if lifted and not axis:
         return
-    target = coeff.rep*_quadratic_axis_multiplier(coeff.ring) if lifted else coeff.rep
+    ring = coeff.ring
+    degree = coeff.total_degree()
+    target = coeff.rep
+    if lifted:
+        a, b, c, d = ring.gens
+        q = ((a-b)**2 + (a-c)**2 + (a-d)**2 + (b-c)**2 + (b-d)**2 + (c-d)**2).quo_ground(3)
+        target = target*q
     seen = set()
     for policy in (None, 'axis', 'inner', 'outer', 'middle'):
-        terms = _axis31_squares(coeff, axis, lifted, policy)
+        terms = _axis31_squares(axis, ring, degree, lifted, policy)
         if terms is None or terms in seen:
             continue
         seen.add(terms)
-        squares = sum((weight*kernel**2 for weight, kernel in terms), coeff.ring.zero)
-        residual = coeff.from_rep(target - _sym_sum_rep(coeff, squares))
+        squares = sum((weight*kernel**2 for weight, kernel in terms), ring.zero)
+        residual = coeff.from_rep(target - _sym_sum_rep(squares))
 
         def prove(terms=terms) -> "Expr":
             sy = coeff.symmetric_sum
@@ -608,11 +614,6 @@ def _match_axis31(coeff: "Coeff", axis: "PolyElement", lifted: bool) -> "Iterato
             return Add(*summands)
 
         yield residual, prove
-
-
-def _quadratic_axis_multiplier(ring):
-    """Return a symmetric quadratic form restricting to `(a-1)**2` on `(a,1,1,1)`."""
-    return sum(((u-v)**2 for u, v in combinations(ring.gens, 2)), ring.zero).quo_ground(3)
 
 
 def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Callable[[], Expr]]]":
@@ -665,7 +666,7 @@ def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Ca
     ring = coeff.ring
     a, b, c, d = ring.gens
     first, second = (a-b)**2, (c-d)**2
-    q = _quadratic_axis_multiplier(ring).mul_ground(3).quo_ground(4)
+    q = (first + second + (a-c)**2 + (a-d)**2 + (b-c)**2 + (b-d)**2).quo_ground(4)
 
     @lru_cache(maxsize=None)
     def kernel(k, power):
@@ -676,10 +677,10 @@ def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Ca
             (k, ring.from_dict({(i, j, 0, 0): v for (i, j), v in layer.items()}).quo_ground(16))
             for k, layer in enumerate(layers, 1) if layer
         )
-        for powers in _axis22_powers(coeff, face, layers):
+        for powers in _axis22_powers(face, layers):
             terms = tuple((k, weight, power) for (k, weight), power in zip(weights, powers))
             lifted_weight = sum((weight*kernel(k, power) for k, weight, power in terms), ring.zero)
-            block = _sym_sum_rep(coeff, first*second*lifted_weight)
+            block = _sym_sum_rep(first*second*lifted_weight)
             remaining = coeff.from_rep(coeff.rep - block)
             remaining_face = _face211(remaining.rep)
             if remaining_face is None:
@@ -698,9 +699,7 @@ def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Ca
             yield remaining, remaining_face, prove
 
 
-def _axis22_powers(
-    coeff: "Coeff", face: "PolyElement", layers: "Sequence[PolyElement]"
-) -> "Iterator[Tuple[int, ...]]":
+def _axis22_powers(face: "PolyElement", layers: "Sequence[PolyElement]") -> "Iterator[Tuple[int, ...]]":
     """Yield the quadratic powers for the nonzero layers, in layer order.
 
     The input `face` is the restriction to `(x,y,1,1)` divided by
@@ -724,9 +723,10 @@ def _axis22_powers(
     weights = [(k, w) for k, w in enumerate(layers, 1) if w]
     usage: List[List[List[Any]]] = [[[] for _ in range(k+1)] for k, _ in weights]
     budget: List[Any] = []
-    zero = coeff.domain.zero
-    if coeff.is_rational:
-        points = tuple(map(coeff.domain.convert, range(4)))
+    domain = face.ring.domain
+    zero = domain.zero
+    if domain.is_QQ or domain.is_ZZ:
+        points = tuple(map(domain.convert, range(4)))
         for x, y in combinations_with_replacement(points, 2):
             first, second = (x-1)**2, (y-1)**2
             q = (first+second)/2 + (x-y)**2/4
@@ -909,10 +909,10 @@ def _prove_axis22_disc22(coeff: "Coeff", margin: "PolyElement") -> Optional["Exp
     => s(a6b4c2+a6b4cd-a6b3c3-a6b2c2d2+a5b5c2+a5b5cd-4a5b4c2d-2a5b3c3d+2a5b3c2d2-a4b4c4+2a4b4c3d+a4b4c2d2-a4b3c3d2+a3b3c3d3)
     """
     degree = coeff.total_degree() - 4
-    match = _match_axis22_d4(coeff, margin, degree)
+    ring = coeff.ring
+    match = _match_axis22_d4(margin, ring, degree)
     if match is None:
         return None
-    ring = coeff.ring
     modular_weight, quotient = match
     axis_weight = _disc22_weight(modular_weight)
     face_weight = _disc22_weight(_lift_face211_to_D4(quotient, ring, degree))
@@ -927,8 +927,8 @@ def _prove_axis22_disc22(coeff: "Coeff", margin: "PolyElement") -> Optional["Exp
     # The pair square has 16 contributing permutations on axis22.
     a, b, c, d = ring.gens
     pair_square = (a-b)**2*(c-d)**2
-    axis_block = _sym_sum_rep(coeff, axis_weight*pair_square)
-    face_block = _sym_sum_rep(coeff, face_weight*pair_square)
+    axis_block = _sym_sum_rep(axis_weight*pair_square)
+    face_block = _sym_sum_rep(face_weight*pair_square)
     remainder = _prove_discriminant_remainder(coeff.from_rep(16*coeff.rep - axis_block - face_block))
     if remainder is None:
         return None
@@ -945,13 +945,14 @@ def _prove_axis22_disc22(coeff: "Coeff", margin: "PolyElement") -> Optional["Exp
 
 
 def _match_axis22_d4(
-    coeff: "Coeff", margin: "PolyElement", degree: int
+    face: "PolyElement", ring: "PolyRing", degree: int
 ) -> Optional[Tuple["PolyElement", "PolyElement"]]:
     """Return the modular D4 weight and the quotient left for face211."""
-    a, b, _, _ = coeff.ring.gens
-    weight = _lift_axis22_to_D4(margin, coeff.ring, degree)
-    projection = weight.evaluate([(a, coeff.domain.one), (b, coeff.domain.one)])
-    quotient = _axis22_quotient(margin, projection)
+    a, b, _, _ = ring.gens
+    one = ring.domain.one
+    weight = _lift_axis22_to_D4(face, ring, degree)
+    projection = weight.evaluate([(a, one), (b, one)])
+    quotient = _axis22_quotient(face, projection)
     if quotient is None:
         return None
     return weight, quotient
@@ -991,7 +992,7 @@ def _prove_axis22_lifted(coeff: "Coeff", margin: "PolyElement", *, balanced: boo
         if quotient is None:
             return None
     else:
-        modular = _match_axis22_d4(coeff, margin, degree)
+        modular = _match_axis22_d4(margin, ring, degree)
         if modular is None:
             return None
         weight, quotient = modular
@@ -1011,10 +1012,10 @@ def _prove_axis22_lifted(coeff: "Coeff", margin: "PolyElement", *, balanced: boo
         dih_terms = tuple(w.as_expr().together()*difference**(2*i) for i, w in enumerate(layers) if w)
 
     cross = ((a-c)*(a-d)*(b-c)*(b-d))**2
-    multiplier = _sym_sum_rep(coeff, (a-b)**2*(c-d)**2)
+    multiplier = _sym_sum_rep((a-b)**2*(c-d)**2)
     face_weight = _lift_face(quotient, ring, degree-2)
-    axis_block = 2*_sym_sum_rep(coeff, cross*weight)
-    face_block = 4*_sym_sum_rep(coeff, cross*(c-d)**2*face_weight)
+    axis_block = 2*_sym_sum_rep(cross*weight)
+    face_block = 4*_sym_sum_rep(cross*(c-d)**2*face_weight)
     remainder = _prove_discriminant_remainder(
         coeff.from_rep(coeff.rep*multiplier - axis_block - face_block), coefficients_only=layers is not None
     )
@@ -1101,9 +1102,9 @@ def _prove_axis22_disc3(coeff: "Coeff", margin: "PolyElement") -> Optional["Expr
     a, b, c, d = ring4.gens
     common_weight = (a*b*c*d)**common
     axis_weight = ring4.from_dict({(i, j, 0, 0): v for (i, j), v in trace.items()}).quo_ground(16)
-    axis_block = _sym_sum_rep(coeff, common_weight*axis_weight*(a-b)**2*(c-d)**2)
+    axis_block = _sym_sum_rep(common_weight*axis_weight*(a-b)**2*(c-d)**2)
     triple_diff = (a-b)*(a-c)*(b-c)
-    triple_block = _sym_sum_rep(coeff, common_weight*triple_weight*triple_diff**2)
+    triple_block = _sym_sum_rep(common_weight*triple_weight*triple_diff**2)
     remainder = _prove_discriminant_remainder(
         coeff.from_rep(coeff.rep - axis_block - triple_block)
     )
