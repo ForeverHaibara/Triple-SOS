@@ -110,18 +110,6 @@ def _axis22_trace(face: "PolyElement", degree: int) -> "PolyElement":
     return face.ring.from_dict(trace)
 
 
-def _axis22_quotient(margin: "PolyElement", projection: "PolyElement") -> Optional["PolyElement"]:
-    """Return `(margin-projection)/(x-y)**2` in the binary ring, if exact.
-
-    The two polynomials represent the collision-plane quotient and the
-    projection of a correction to it. For symmetric binary polynomials,
-    exactness is equivalent to matching their diagonal, the two-pair trace.
-    """
-    x, y = margin.ring.gens
-    quotient, rem = (margin-projection).div((x-y)**2)
-    return None if rem else quotient
-
-
 def _balanced_power(x, y, n: int):
     """Return the symmetric binary form `(x*y)**(n//2)*((x+y)/2)**(n%2)`.
 
@@ -270,7 +258,7 @@ def _minimum_binary_square_tail(
     return None
 
 
-def _lift_axis22_to_D4(
+def _lift_axis22_to_d4(
     poly: "PolyElement",
     ring: "PolyRing",
     degree: int
@@ -288,7 +276,7 @@ def _lift_axis22_to_D4(
     >>> from sympy.polys.rings import ring
     >>> ring4, a, b, c, d = ring("a,b,c,d", QQ)
     >>> ring2, x, y = ring("x,y", QQ)
-    >>> _lift_axis22_to_D4(x + y + 2, ring4, 1).as_expr()
+    >>> _lift_axis22_to_d4(x + y + 2, ring4, 1).as_expr()
     a + b + c + d
     """
     q: Dict[Tuple[int, ...], Any] = {}
@@ -326,18 +314,6 @@ def _lift_axis22_to_D4(
         q[(s, r, s, r)] += (const - const2)/2
 
     return ring.from_dict(q)
-
-
-def _lift_face211_to_D4(quotient: "PolyElement", ring, degree: int) -> "PolyElement":
-    """Lift `(c-d)**2*quotient(c,d)` from `a=b=1` to a D4 form.
-
-    The result has total degree `degree` and vanishes whenever both
-    pairs are equal. The quotient is symmetric in its two generators.
-    """
-    a, b, c, d = ring.gens
-    correction = (c-d)**2*_lift_face(quotient, ring, degree-2)
-    swapped = ring.from_dict({(k, l, i, j): value for (i, j, k, l), value in correction.items()})
-    return correction + swapped
 
 
 def _axis31_squares(
@@ -867,17 +843,18 @@ def _axis22_layer_quotient(margin: "PolyElement", layers: List["PolyElement"]) -
         px = ring.from_dict({(i, 0): v for (i, _), v in weight.items()})
         py = ring.from_dict({(0, i): v for (i, _), v in weight.items()})
         projection += (px+py).quo_ground(2)*_balanced_power(first, second, k)
-    return _axis22_quotient(margin, projection)
+    quotient, rem = (margin-projection).div((x-y)**2)
+    return None if rem else quotient
 
 
 # Symmetric forms vanishing on (a,1,1,1)
 
 
-def _prove_axis22_disc22(coeff: "Coeff", margin: "PolyElement") -> Optional["Expr"]:
+def _prove_axis22_disc22(coeff: "Coeff", face: "PolyElement") -> Optional["Expr"]:
     """
     Prove a symmetric quaternary form `F` vanishing on axis31 with pair squares.
 
-    The supplied `margin` is `F(1,1,c,d)/((c-1)*(d-1))**2`.
+    The supplied `face` is `F(1,1,c,d)/((c-1)*(d-1))**2`.
 
     Match axis22 at the original degree with a modular D4 lift. The
     lifted block is represented modulo the squared Vandermonde as
@@ -910,12 +887,20 @@ def _prove_axis22_disc22(coeff: "Coeff", margin: "PolyElement") -> Optional["Exp
     """
     degree = coeff.total_degree() - 4
     ring = coeff.ring
-    match = _match_axis22_d4(margin, ring, degree)
-    if match is None:
+    a, b, c, d = ring.gens
+    modular_weight = _lift_axis22_to_d4(face, ring, degree)
+    one = ring.domain.one
+    projection = modular_weight.evaluate([(a, one), (b, one)])
+    x, y = face.ring.gens
+    rest, rem = (face-projection).div((x-y)**2)
+    if rem:
         return None
-    modular_weight, quotient = match
     axis_weight = _disc22_weight(modular_weight)
-    face_weight = _disc22_weight(_lift_face211_to_D4(quotient, ring, degree))
+
+    # The swapped lift completes the D4 weight and vanishes on a=b=1.
+    face_lift = (c-d)**2*_lift_face(rest, ring, degree-2)
+    swapped = ring.from_dict({(k, l, i, j): value for (i, j, k, l), value in face_lift.items()})
+    face_weight = _disc22_weight(face_lift + swapped)
     weight = axis_weight + face_weight
 
     # A negative boundary value rules out this weight before D4 factorization.
@@ -925,7 +910,6 @@ def _prove_axis22_disc22(coeff: "Coeff", margin: "PolyElement") -> Optional["Exp
             return None
 
     # The pair square has 16 contributing permutations on axis22.
-    a, b, c, d = ring.gens
     pair_square = (a-b)**2*(c-d)**2
     axis_block = _sym_sum_rep(axis_weight*pair_square)
     face_block = _sym_sum_rep(face_weight*pair_square)
@@ -944,20 +928,6 @@ def _prove_axis22_disc22(coeff: "Coeff", margin: "PolyElement") -> Optional["Exp
     return (main + remainder)/16
 
 
-def _match_axis22_d4(
-    face: "PolyElement", ring: "PolyRing", degree: int
-) -> Optional[Tuple["PolyElement", "PolyElement"]]:
-    """Return the modular D4 weight and the quotient left for face211."""
-    a, b, _, _ = ring.gens
-    one = ring.domain.one
-    weight = _lift_axis22_to_D4(face, ring, degree)
-    projection = weight.evaluate([(a, one), (b, one)])
-    quotient = _axis22_quotient(face, projection)
-    if quotient is None:
-        return None
-    return weight, quotient
-
-
 def _disc22_weight(dih: "PolyElement") -> "PolyElement":
     """Replace a D4 weight on the cross product by a weight on the pair square."""
     ring = dih.ring
@@ -966,10 +936,10 @@ def _disc22_weight(dih: "PolyElement") -> "PolyElement":
     return dih_c + dih_d - dih
 
 
-def _prove_axis22_lifted(coeff: "Coeff", margin: "PolyElement", *, balanced: bool) -> Optional["Expr"]:
+def _prove_axis22_lifted(coeff: "Coeff", face: "PolyElement", *, balanced: bool) -> Optional["Expr"]:
     """Prove a symmetric form `F` vanishing on axis31 with a quartic multiplier.
 
-    The supplied `margin` is `F(1,1,c,d)/((c-1)*(d-1))**2`.
+    The supplied `face` is `F(1,1,c,d)/((c-1)*(d-1))**2`.
     Its homogenization is `S(x,y,z) = F(x,y,z,z)/((x-z)*(y-z))**2`.
 
     With `balanced=True`, lift the even difference layers of `S(x,x,z)`
@@ -983,22 +953,19 @@ def _prove_axis22_lifted(coeff: "Coeff", margin: "PolyElement", *, balanced: boo
     a, b, c, d = ring.gens
     degree = coeff.total_degree() - 4
     if balanced:
-        match = _balanced_axis22_weight(coeff, _axis22_trace(margin, degree))
-        if match is None:
+        lift = _balanced_axis22_weight(coeff, _axis22_trace(face, degree))
+        if lift is None:
             return None
-        weight, layers = match
-        projection = weight.evaluate([(a, coeff.domain.one), (b, coeff.domain.one)])
-        quotient = _axis22_quotient(margin, projection)
-        if quotient is None:
-            return None
+        weight, layers = lift
     else:
-        modular = _match_axis22_d4(margin, ring, degree)
-        if modular is None:
-            return None
-        weight, quotient = modular
+        weight = _lift_axis22_to_d4(face, ring, degree)
         layers = None
 
-    if not _nonnegative_coeffs(coeff, quotient.values()):
+    one = ring.domain.one
+    projection = weight.evaluate([(a, one), (b, one)])
+    x, y = face.ring.gens
+    rest, rem = (face-projection).div((x-y)**2)
+    if rem or not _nonnegative_coeffs(coeff, rest.values()):
         return None
     u, v, z, t = coeff.gens
     if layers is None:
@@ -1013,7 +980,7 @@ def _prove_axis22_lifted(coeff: "Coeff", margin: "PolyElement", *, balanced: boo
 
     cross = ((a-c)*(a-d)*(b-c)*(b-d))**2
     multiplier = _sym_sum_rep((a-b)**2*(c-d)**2)
-    face_weight = _lift_face(quotient, ring, degree-2)
+    face_weight = _lift_face(rest, ring, degree-2)
     axis_block = 2*_sym_sum_rep(cross*weight)
     face_block = 4*_sym_sum_rep(cross*(c-d)**2*face_weight)
     remainder = _prove_discriminant_remainder(
@@ -1091,8 +1058,9 @@ def _prove_axis22_disc3(coeff: "Coeff", margin: "PolyElement") -> Optional["Expr
         return None
     projection = (ring.from_dict({(i, 0): v for (i,j), v in trace.items()})
                   + ring.from_dict({(0, i): v for (i,j), v in trace.items()})).quo_ground(2)
-    quotient = _axis22_quotient(margin, projection)
-    if quotient is None:
+    x, y = ring.gens
+    quotient, rem = (margin-projection).div((x-y)**2)
+    if rem:
         return None
     triple_weight = _face211_disc3_weight(coeff, quotient, degree-2)
     if triple_weight is None:
