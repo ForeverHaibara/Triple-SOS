@@ -13,7 +13,7 @@ from ....utils.monomials import arraylize_sp, invarraylize, poly_reduce_by_symme
 if TYPE_CHECKING:
     from typing import Callable, Iterator
 
-    from sympy import Expr, Poly, Symbol
+    from sympy import Expr, Symbol
     from sympy.polys.domains.domainelement import DomainElement
     from sympy.polys.rings import PolyElement, PolyRing
 
@@ -62,21 +62,16 @@ def _min_negative_coeff_blend(left: "PolyElement", right: "PolyElement"):
     return domain.one
 
 
-def _sym_sum_poly(poly: "Poly") -> "Poly":
-    """Sum a homogeneous polynomial over all permutations of its generators.
-
-    Return a `Poly` with the original generators. Count every permutation,
-    including those that fix the input.
-    """
-    rep = arraylize_sp(poly, expand_cyc=True, sym=True)
-    return invarraylize(rep, poly.gens, degree=poly.total_degree(), sym=True)
-
-
 def _sym_sum_rep(coeff: "Coeff", poly: "PolyElement") -> "PolyElement":
-    """Sum a homogeneous polynomial over all permutations in the ring of `coeff`."""
+    """Sum a homogeneous polynomial over all permutations in the ring of `coeff`.
+
+    Count every permutation, including those that fix the input.
+    """
     if not poly:
         return poly
-    return coeff.from_poly(_sym_sum_poly(coeff.from_rep(poly).as_poly())).rep
+    source = coeff.from_rep(poly).as_poly()
+    vector = arraylize_sp(source, expand_cyc=True, sym=True)
+    return coeff.from_poly(invarraylize(vector, source.gens, degree=source.total_degree(), sym=True)).rep
 
 
 def _collision_margin(coeff: "Coeff") -> Optional["PolyElement"]:
@@ -124,12 +119,13 @@ def _axis22_quotient(margin: "PolyElement", projection: "PolyElement") -> Option
     return None if rem else quotient
 
 
-def _balanced_power(x, y, n):
+def _balanced_power(x, y, n: int):
     """Return the symmetric binary form `(x*y)**(n//2)*((x+y)/2)**(n%2)`.
 
     For a nonnegative integer `n`, the form has nonnegative coefficients
-    and restricts to `x**n` at `y=x`. The lift uses it to replace a power
-    of a repeated variable by a polynomial in the two copies.
+    and restricts to `x**n` at `y=x`. For nonnegative `x,y`, it is at most
+    `((x+y)/2)**n` by AM-GM. The inputs can be polynomials, expressions or
+    scalars supporting division by two.
 
     >>> from sympy.abc import a, b
     >>> _balanced_power(a, b, 4)
@@ -138,30 +134,24 @@ def _balanced_power(x, y, n):
     a**2*b/2 + a*b**2/2
     """
     power = (x*y)**(n//2)
-    return power*((x+y)/2) if n%2 else power
+    return power*(x+y)/2 if n%2 else power
 
 
-def _lift_binary_face(terms, ring, degree: int, *, swap_pairs=False) -> "PolyElement":
-    """Lift the terms of a binary polynomial to a homogeneous four-variable form.
+def _lift_face(face: "PolyElement", ring: "PolyRing", degree: int) -> "PolyElement":
+    """Lift a binary polynomial from `a=b=1` to a homogeneous form of the given degree.
 
-    In a ring with generators `a,b,c,d`, replace each `x**i*y**j` by
-    `a**i*b**j*B(c,d)`, where `B` is the balanced power of degree
-    `degree-i-j`. Setting `c=d=1` recovers the binary polynomial. With
-    `swap_pairs=True`, the free variables are `c,d` instead of `a,b`.
-    The input has degree at most `degree`, and the domain supports exact
-    division by two.
+    Lift `x**i*y**j` to `B(a,b)*c**i*d**j`, where `B` is the balanced
+    power of degree `degree-i-j`. The input has degree at most `degree`,
+    and the domain supports exact division by two.
     """
     weights = {}
-    for (i, j), value in terms:
+    for (i, j), value in face.items():
         half, odd = divmod(degree-i-j, 2)
         if odd:
             value /= 2
-        exponents = (i, j, half+odd, half)
-        weights[exponents] = value
+        weights[(half+odd, half, i, j)] = value
         if odd:
-            weights[(i, j, half, half+1)] = value
-    if swap_pairs:
-        weights = {(k, l, i, j): value for (i, j, k, l), value in weights.items()}
+            weights[(half, half+1, i, j)] = value
     return ring.from_dict(weights)
 
 
@@ -317,11 +307,8 @@ def _lift_axis22_to_D4(
         [1, 0, 3, 2],
         [2, 3, 1, 0],
         [3, 2, 1, 0]]
-    def mp(k, a):
-        return tuple(k[i] for i in a)
-
-    for a in D4:
-        q.update({mp(k, a): v for k, v in q.items()})
+    for perm in D4:
+        q.update({tuple(monomial[i] for i in perm): value for monomial, value in q.items()})
 
     if degree % 2 == 0:
         # determine the coeff of (r, s, r, s) by the relation
@@ -345,7 +332,7 @@ def _lift_face211_to_D4(quotient: "PolyElement", ring, degree: int) -> "PolyElem
     pairs are equal. The quotient is symmetric in its two generators.
     """
     a, b, c, d = ring.gens
-    correction = (c-d)**2*_lift_binary_face(quotient.items(), ring, degree-2, swap_pairs=True)
+    correction = (c-d)**2*_lift_face(quotient, ring, degree-2)
     swapped = ring.from_dict({(k, l, i, j): value for (i, j, k, l), value in correction.items()})
     return correction + swapped
 
@@ -396,7 +383,7 @@ def _quaternary_axis_squares(coeff: "Coeff", axis: "PolyElement", lifted: bool, 
     >>> _quaternary_axis_squares(coeff, axis, lifted=False) is None
     True
     >>> (weight, kernel), = _quaternary_axis_squares(coeff, axis, lifted=True)
-    >>> correction = _sym_sum_poly(coeff.from_rep(weight * kernel**2).as_poly())
+    >>> correction = coeff.from_rep(_sym_sum_rep(coeff, weight * kernel**2)).as_poly()
     >>> correction.eval(b, 1).eval(c, 1).eval(d, 1).as_expr() == (a**3*(a-1)**4).expand()
     True
     """
@@ -604,19 +591,14 @@ def _match_axis31(coeff: "Coeff", axis: "PolyElement", lifted: bool):
         if terms is None or terms in seen:
             continue
         seen.add(terms)
-        residual = coeff.from_rep(target - _axis_squares_rep(coeff, terms))
+        squares = sum((weight*kernel**2 for weight, kernel in terms), coeff.ring.zero)
+        residual = coeff.from_rep(target - _sym_sum_rep(coeff, squares))
         yield residual, partial(_axis31_proof, coeff, terms, lifted)
 
 
 def _quadratic_axis_multiplier(ring):
     """Return a symmetric quadratic form restricting to `(a-1)**2` on `(a,1,1,1)`."""
     return sum(((u-v)**2 for u, v in combinations(ring.gens, 2)), ring.zero).quo_ground(3)
-
-
-def _axis_squares_rep(coeff: "Coeff", terms) -> "PolyElement":
-    """Return `sum(Sym(weight*kernel**2))` in the polynomial ring of `coeff`."""
-    squares = sum((weight*kernel**2 for weight, kernel in terms), coeff.ring.zero)
-    return _sym_sum_rep(coeff, squares)
 
 
 def _axis31_proof(coeff: "Coeff", terms, lifted: bool) -> "Expr":
@@ -629,21 +611,6 @@ def _axis31_proof(coeff: "Coeff", terms, lifted: bool) -> "Expr":
             kernel_expr = kernel_expr.factor()
         squares.append(sy(weight.as_expr().together()*kernel_expr**2))
     return Add(*squares)
-
-
-def _balanced_difference(first, second, k):
-    """Return `(first*second)**(k//2) * ((first+second)/2)**(k%2)`.
-
-    For nonnegative inputs this is at most `((first+second)/2)**k`
-    by AM-GM, with equality when the inputs coincide.
-    """
-    product = (first*second)**(k//2)
-    return product*(first+second)/2 if k%2 else product
-
-
-def _axis22_difference(first, second, q, k, power):
-    """Return `q**power` times the balanced difference kernel of degree `k-power`."""
-    return q**power * _balanced_difference(first, second, k-power)
 
 
 def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Callable[[], Expr]]]":
@@ -700,7 +667,7 @@ def _axis22_candidates(coeff: "Coeff") -> "Iterator[Tuple[Coeff, PolyElement, Ca
 
     @lru_cache(maxsize=None)
     def kernel(k, power):
-        return _axis22_difference(first, second, q, k, power)
+        return q**power * _balanced_power(first, second, k-power)
 
     for layers in _axis22_layer_splits(coeff, margin, coeff.total_degree() - 4):
         weights = tuple(
@@ -724,7 +691,7 @@ def _axis22_layer_proof(coeff: "Coeff", terms: Tuple[Tuple[int, "PolyElement", i
     sy = coeff.symmetric_sum
     q = sy(first)/16
     return Add(*(
-        q**power * sy(weight.as_expr().together()*first*second*_balanced_difference(first, second, k-power))
+        q**power * sy(weight.as_expr().together()*first*second*_balanced_power(first, second, k-power))
         for k, weight, power in terms
     ))
 
@@ -763,7 +730,7 @@ def _axis22_quadratic_choices(coeff: "Coeff", margin: "PolyElement", layers: Lis
             projections = []
             for k, weight in weights:
                 projection = sum((v*(x**i+y**i) for (i, _), v in weight.items()), zero)/2
-                balanced = _balanced_difference(first, second, k)
+                balanced = _balanced_power(first, second, k)
                 projections.append((projection, balanced))
                 available -= projection*balanced
             if available < 0:
@@ -771,7 +738,7 @@ def _axis22_quadratic_choices(coeff: "Coeff", margin: "PolyElement", layers: Lis
             budget.append(available)
             for (k, _), (projection, balanced), costs in zip(weights, projections, usage):
                 for power, values in enumerate(costs):
-                    extra = projection*(_axis22_difference(first, second, q, k, power)-balanced)
+                    extra = projection*(q**power*_balanced_power(first, second, k-power)-balanced)
                     if extra > available:
                         del costs[power:]
                         break
@@ -895,7 +862,7 @@ def _axis22_layer_quotient(margin: "PolyElement", layers: List["PolyElement"]) -
     for k, weight in enumerate(layers):
         px = ring.from_dict({(i, 0): v for (i, _), v in weight.items()})
         py = ring.from_dict({(0, i): v for (i, _), v in weight.items()})
-        projection += (px+py).quo_ground(2)*_balanced_difference(first, second, k)
+        projection += (px+py).quo_ground(2)*_balanced_power(first, second, k)
     return _axis22_quotient(margin, projection)
 
 
@@ -1041,7 +1008,7 @@ def _prove_axis22_lifted(coeff: "Coeff", margin: "PolyElement", *, balanced: boo
 
     cross = ((a-c)*(a-d)*(b-c)*(b-d))**2
     multiplier = _sym_sum_rep(coeff, (a-b)**2*(c-d)**2)
-    face_weight = _lift_binary_face(quotient.items(), ring, degree-2, swap_pairs=True)
+    face_weight = _lift_face(quotient, ring, degree-2)
     axis_block = 2*_sym_sum_rep(coeff, cross*weight)
     face_block = 4*_sym_sum_rep(coeff, cross*(c-d)**2*face_weight)
     remainder = _prove_discriminant_remainder(
