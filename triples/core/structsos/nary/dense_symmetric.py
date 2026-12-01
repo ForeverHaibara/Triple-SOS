@@ -262,6 +262,70 @@ def _negative_binary_value(coeff: "Coeff", residual: _OrbitCoeffs) -> bool:
     return False
 
 
+def _linear_vandermonde_layer(
+    coeff: "Coeff", shape: Tuple[int, ...], w: "PolyElement",
+) -> Optional[Tuple[_OrbitCoeffs, "Expr"]]:
+    """Certify a subset Vandermonde square times a linear weight from its hook face.
+
+    For a k-subset T write s for its sum, p for the total and q = n-k.
+    The two endpoint weights are p-s and (q+1)s-p. On the hook face there
+    are q+1 live subsets. Their weights are q times the repeated variable
+    and q times the sum of the singletons, respectively.
+
+    Examples
+    --------
+    :: gens = [a,b,c,d,e], sym = "sym", ineqs = [a,b,c,d,e]
+
+    => s((a-b)2(a-c)2(b-c)2(2(a+b+c)-d-e))
+
+    => s((a-b)2(a-c)2(b-c)2(3(a+b+c)-d-e))
+
+    :: gens = [a,b,c,d,e,f], sym = "sym", ineqs = [a,b,c,d,e,f]
+
+    => s((a-b)2(a-c)2(b-c)2(3(a+b+c)-d-e-f)+(a-b)2(c-d)2(e-f)2(a+b))
+    """
+    n, k = coeff.nvars, len(shape)
+    q = n-k
+    if not q or k < 2 or shape[1] != 1 or coeff.total_degree() != k*(k-1)+1:
+        return None
+    ts = w.ring.gens
+    zero = coeff.domain.zero
+    outside = w.get((1,)+(0,)*(k-1), zero)
+    inside = w.get((0,1)+(0,)*(k-2), zero)
+    if w != ts[0]*outside + sum(ts[1:])*inside or not _nonnegative(coeff, [outside, inside]):
+        return None
+
+    # Other multiplicities may have the same hook trace. Return the full
+    # orbit vector so the sweep certifies what remains after subtraction.
+    xs = coeff.ring.gens
+    scale = q*(q+1)
+    mass = factorial(k)*factorial(q)
+    weight = (outside-inside)*sum(xs[k:]) + q*inside*sum(xs[:k])
+    seed = (_vandermonde(xs[:k])**2*weight).mul_ground(factorial(n)).quo_ground(scale*mass)
+    block = _orbit_coeffs(seed)
+
+    xs = coeff.gens
+    s, tail = Add(*xs[:k]), Add(*xs[k:])
+    vand = Mul(*(a-b for a, b in combinations(xs[:k], 2)))
+    sym = coeff.symmetric_sum
+    if _nonnegative(coeff, [outside-inside]):
+        weight = coeff.to_sympy(outside-inside)*tail + coeff.to_sympy(q*inside)*s
+        return block, sym(vand**2*weight)/(scale*mass)
+
+    # p*((q+1)s-p): first center the complement at its mean. For each
+    # (k+1)-subset its signed Vandermonde cofactors v_i satisfy sum(x_i*v_i)=0.
+    # This turns the remaining sum into x_i*x_j*(v_i+v_j)**2.
+    mean = tail/q
+    numerator = q*sym(vand**2*(s-mean)**2)
+    if q > 1:
+        numerator += q*(q+1)*sym(vand**2*(xs[k]-mean)**2)
+    common = Mul(*(a-b for a, b in combinations(xs[2:k+1], 2)))
+    difference = Mul(*(xs[1]-a for a in xs[2:k+1])) - Mul(*(xs[0]-a for a in xs[2:k+1]))
+    numerator += k*q*(q+1)*sym(xs[0]*xs[1]*(common*difference)**2)/2
+    native = coeff.to_sympy(outside)*sym(vand**2*tail) if outside else 0
+    return block, (native + coeff.to_sympy(inside)*numerator/(s+tail))/(scale*mass)
+
+
 def _sweep(coeff: "Coeff", residual: Optional[_OrbitCoeffs] = None) -> Optional["Expr"]:
     """Subtract certified blocks in normalized monomial-orbit coordinates.
 
@@ -272,6 +336,14 @@ def _sweep(coeff: "Coeff", residual: Optional[_OrbitCoeffs] = None) -> Optional[
     """
     n, degree = coeff.nvars, coeff.total_degree()
     shapes = _collision_shapes(n, degree)
+
+    def subtract(residual: _OrbitCoeffs, block: _OrbitCoeffs) -> _OrbitCoeffs:
+        rest = residual.copy()
+        for exp, value in block.items():
+            rest[exp] = rest.get(exp, coeff.domain.zero)-value
+            if not rest[exp]:
+                del rest[exp]
+        return rest
 
     def visit(start: int, residual: _OrbitCoeffs) -> Optional[List["Expr"]]:
         if not residual:
@@ -308,18 +380,19 @@ def _sweep(coeff: "Coeff", residual: Optional[_OrbitCoeffs] = None) -> Optional[
                 if key in seen:
                     continue
                 seen.add(key)
-                rest = residual.copy()
-                for exp, value in block.items():
-                    rest[exp] = rest.get(exp, coeff.domain.zero)-value
-                    if not rest[exp]:
-                        del rest[exp]
-                proof = visit(index+1, rest)
+                proof = visit(index+1, subtract(residual, block))
                 if proof is not None:
                     vand = Mul(*(a.as_expr()-b.as_expr() for c in columns
                                  for a, b in combinations(c, 2)))
                     weight = Add(*(a.as_expr()*b.as_expr().factor()**2 for a, b in terms))
                     proof.append(coeff.symmetric_sum(vand**2*weight)/mass)
                     return proof
+            layer = _linear_vandermonde_layer(coeff, shape, w)
+            if layer is not None:
+                block, term = layer
+                proof = visit(index+1, subtract(residual, block))
+                if proof is not None:
+                    return proof + [term]
             return None
         return None
 
@@ -334,22 +407,8 @@ def _schur_axis(coeff: "Coeff", axis: "PolyElement") -> Optional["Expr"]:
     weighted by the elementary symmetric function of degree b outside T.
     Its singleton quotient is `binom(n-1,2)*binom(n-3,b)*u**m*z**b`.
     Match those terms, then send the entire residual to the collision sweep.
-    All rational blocks below use the same variance multiplier V.
-
-    For a marked vertex a, transfer the complement weight to all slots
-    outside a. Its scale is fixed by the singleton axis. The transfer
-    difference uses two disjoint squared edges and already vanishes on
-    that axis. Multiplying the marked-vertex Schur sum by V gives the
-    squares with roots `(a-b)*(a-c)` and `(b-c)*sum(a-x for x outside T)`.
-    The remaining triple Vandermonde square has the second divided
-    difference of the vertex weight as coefficient. For a power m this
-    difference is the complete homogeneous polynomial of degree m-2.
-    Expanding the elementary complement weight gives the three terms of
-    'divided' below. In its middle term each monomial has coefficient
-    equal to its support size minus one.
     """
     n = coeff.nvars
-    N = n-1
     xs = coeff.ring.gens
     a, b, c = xs[:3]
     families = []
@@ -371,6 +430,27 @@ def _schur_axis(coeff: "Coeff", axis: "PolyElement") -> Optional["Expr"]:
     rest = _sweep(coeff, residual) if residual else 0
     if rest is None:
         return None
+    return rest + _schur_sum(coeff, families)
+
+
+def _schur_sum(coeff: "Coeff", families: Sequence[Tuple[int, int, Any]]) -> "Expr":
+    """Certify a positive combination of complement-weighted Schur sums using one variance.
+
+    Each triple (m, j, scale) weights the ternary Schur sum of exponent m
+    by the elementary symmetric polynomial of degree j outside its three slots.
+    Transfer this weight to the complement of a single marked vertex a.
+    The transfer difference uses two disjoint squared edges. Multiplying the
+    marked-vertex sum by the variance gives squares with roots `(a-b)*(a-c)`
+    and `(b-c)*sum(a-x for x outside T)`. The triple Vandermonde square is
+    weighted by a second divided difference. For a power m this is the complete
+    homogeneous polynomial of degree m-2. Expanding the elementary complement
+    gives the three terms in divided; the middle term's monomial coefficients
+    are their support sizes minus one.
+    """
+    n = coeff.nvars
+    N = n-1
+    xs = coeff.ring.gens
+    a, b, c = xs[:3]
 
     @lru_cache(None)
     def elementary(start: int, j: int) -> "PolyElement":
@@ -434,11 +514,113 @@ def _schur_axis(coeff: "Coeff", axis: "PolyElement") -> Optional["Expr"]:
         return Add(*(coeff.symmetric_sum(weight.as_expr()*root.as_expr().factor()**2)
                      for root, weight in table.items()))
 
-    result = rest + render(native)
+    result = render(native)
     if lifted:
         variance = coeff.symmetric_sum((coeff.gens[0]-coeff.gens[1])**2)/(2*factorial(n-2))
         result += render(lifted)/variance
     return result
+
+
+def _hook_differences(coeff: "Coeff", orbits: _OrbitCoeffs) -> Optional["Expr"]:
+    """Reduce signed monomial averages to first and second differences of hooks.
+
+    In degree d let H_s be the orbit average with exponents
+    (d-s+1, 1, ..., 1) on s slots. A negative orbit is bounded above
+    by H_s. A positive orbit can be bounded below by H_min(n,d) if its
+    largest exponent reaches that of the terminal hook. Both comparisons
+    transfer one exponent unit at a time.
+
+    Examples
+    --------
+    :: gens = [a,b,c,d,e], sym = "sym", ineqs = [a,b,c,d,e]
+
+    => s(a)s(a7)-2s(ab)s(a6)+s(abc)s(a5)
+
+    :: gens = [a,b,c,d,e,f], sym = "sym", ineqs = [a,b,c,d,e,f]
+
+    => 3125(a6+b6+c6+d6+e6+f6-6abcdef)-(a+b+c+d+e+f)6+46656abcdef
+    """
+    n, d = coeff.nvars, coeff.total_degree()
+    if d < 3 or not coeff.is_rational or sum(orbits.values()):
+        return None
+    length = min(d, n)
+    terminal = d-length+1
+    zero = coeff.domain.zero
+    hooks = [zero]*(length+1)
+    nonhooks = []
+    for powers, v in orbits.items():
+        s = len(powers)
+        if s == 1 or powers[1] == 1:
+            hooks[s] += v
+        else:
+            if v > 0 and powers[0] < terminal:
+                return None
+            hooks[s if v < 0 else length] += v
+            nonhooks.append((powers, v))
+
+    # Store each elementary transfer by its two exponents before transfer
+    # and the untouched slots. Build polynomials only after all signs pass.
+    edges: Dict[Tuple[int, int, _Exponents], Any] = {}
+
+    def edge(i: int, j: int, tail: _Exponents, weight: Any) -> None:
+        key = (i, j, tail)
+        edges[key] = edges.get(key, zero) + weight
+
+    # H_s-H_(s+1) has coefficient equal to the prefix mass. A second
+    # difference C_s supplies +1 at s and -1 at s+1. Work backwards to
+    # use just enough curvature to cover each deficit.
+    prefix = zero
+    first = [zero]*length
+    for s in range(1, length):
+        prefix += hooks[s]
+        first[s] = prefix
+    families = []
+    curvature = zero
+    for s in range(length-1, 0, -1):
+        need = max(zero, curvature-first[s])
+        if need:
+            if s == 1:
+                return None
+            b = s-2
+            scale = need*(2*factorial(b)*factorial(n-3-b))/factorial(n)
+            families.append((d-s, b, scale))
+        weight = first[s]+need-curvature
+        if weight:
+            edge(d-s+1, 0, (1,)*(s-1), weight)
+        curvature = need
+
+    for powers, v in nonhooks:
+        if v < 0:
+            # Move excess units to the largest slot, recording the reverse transfers.
+            head = powers[0]
+            for j, exponent in enumerate(powers[1:], 1):
+                tail = powers[j+1:] + (1,)*(j-1)
+                for b in range(exponent-1, 0, -1):
+                    head += 1
+                    edge(head, b, tail, -v)
+        else:
+            slots = list(powers)
+            for j, exponent in enumerate(powers):
+                for a in range(exponent, terminal if j == 0 else 1, -1):
+                    tail = tuple(sorted(slots[:j] + slots[j+1:], reverse=True))
+                    edge(a, 0, tail, v)
+                    slots[j] -= 1
+                    slots.append(1)
+
+    # Pair opposite orientations of a transfer (i,j) -> (i-1,j+1).
+    # Its difference is half the average of (a-b)^2 times this pair weight.
+    xs = coeff.ring.gens
+    a, b = xs[:2]
+    pair_weight = coeff.ring.zero
+    for (i, j, tail), v in edges.items():
+        m = i-j-2
+        quotient = sum(a**l*b**(m-l) for l in range(m+1))
+        untouched = prod(x**p for x, p in zip(xs[2:], tail))
+        pair_weight += (quotient*(a*b)**j*untouched).mul_ground(v)
+    proof = _schur_sum(coeff, families) if families else 0
+    if pair_weight:
+        proof += coeff.symmetric_sum((coeff.gens[0]-coeff.gens[1])**2*pair_weight.as_expr())/(2*factorial(n))
+    return proof
 
 
 def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
@@ -479,6 +661,10 @@ def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
 def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     """Match successive equal-variable restrictions of a homogeneous symmetric form.
 
+    First try differences of hook monomial averages, grouped by support size.
+    First differences give weighted pair squares; all second differences
+    share the same variance multiplier in the Schur certificate.
+
     Process multiplicities in increasing order of the degree of their column
     Vandermonde square. A block of shape lambda vanishes on every shape it
     does not dominate. On its own face it has one factor
@@ -509,7 +695,10 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     """
     if coeff.nvars < 3:
         return None
-    solution = _sweep(coeff)
+    orbits = _orbit_coeffs(coeff.rep)
+    solution = _hook_differences(coeff, orbits)
+    if solution is None:
+        solution = _sweep(coeff, orbits)
     if solution is None:
         axis = coeff.rep.evaluate([(x, coeff.domain.one) for x in coeff.ring.gens[1:]])
         axis, rem = axis.div((axis.ring.gens[0]-1)**2)
