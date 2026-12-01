@@ -3,7 +3,7 @@ from functools import lru_cache, reduce
 from itertools import combinations, product
 from math import factorial
 from operator import mul
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from sympy import Add, Mul, prod
 from sympy.polys.rings import PolyRing
@@ -327,35 +327,6 @@ def _sweep(coeff: "Coeff", residual: Optional[_OrbitCoeffs] = None) -> Optional[
     return Add(*proof) if proof is not None else None
 
 
-def _cubic_axis(coeff: "Coeff", axis: "PolyElement") -> Optional["Expr"]:
-    """The axis quotient is `alpha*z + beta*u`, with u the singleton.
-
-    Averaging a cubic square `x_i*L**2` with L zero on the diagonal gives
-    `(n-1)*alpha >= beta` by Cauchy's inequality. The two boundary rays
-    below realize equality and beta=0. The remaining ray u needs e1.
-    """
-    n = coeff.nvars
-    zero = coeff.domain.zero
-    alpha, beta = axis.get((0,), zero), axis.get((1,), zero)
-    if not _nonnegative(coeff, [alpha, beta]):
-        return None
-    a, b = coeff.gens[:2]
-    z = Add(*coeff.gens[2:])/(n-2)
-    e1 = Add(*coeff.gens)
-    sy = coeff.symmetric_sum
-    edge = sy((a-b)**2*z)/(2*factorial(n-1))
-    if _nonnegative(coeff, [(n-1)*alpha-beta]):
-        star = coeff.cyclic_sum(a*(n*a-e1)**2)/(n-1)**2
-        return coeff.to_sympy(beta)*star + coeff.to_sympy(alpha-beta/(n-1))*edge
-    # Match e1 times the u ray first on (n-1,1), then on (n-2,2).
-    linear = sy((a-b)**2*((n-1)*a*b + (a+b-z)**2))/(2*factorial(n-1))
-    disjoint: Union[int, "Expr"] = 0
-    if n >= 4:
-        c, d = coeff.gens[2:4]
-        disjoint = sy((a-b)**2*(c-d)**2)/(4*(n-2)**2*factorial(n-4))
-    return coeff.to_sympy(alpha)*edge + coeff.to_sympy(beta)*(linear+disjoint)/e1
-
-
 def _schur_axis(coeff: "Coeff", axis: "PolyElement") -> Optional["Expr"]:
     """Lift an axis monomial using a three-variable Schur sum with a complement weight.
 
@@ -526,7 +497,7 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
 
     => 4(a5+b5+c5+d5+e5)+5abcde-(a+b+c+d+e)(a4+b4+c4+d4+e4)
 
-    => s(a(a-b)(a-c))
+    => s(a3+a2b)
 
     => s(a4d(a-b)(a-c))
 
@@ -538,13 +509,12 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     """
     if coeff.nvars < 3:
         return None
-    axis = coeff.rep.evaluate([(x, coeff.domain.one) for x in coeff.ring.gens[1:]])
-    axis, rem = axis.div((axis.ring.gens[0]-1)**2)
-    if not rem and coeff.total_degree() == 3:
-        return _cubic_axis(coeff, axis)
     solution = _sweep(coeff)
-    if solution is None and axis and not rem:
-        solution = _schur_axis(coeff, axis)
+    if solution is None:
+        axis = coeff.rep.evaluate([(x, coeff.domain.one) for x in coeff.ring.gens[1:]])
+        axis, rem = axis.div((axis.ring.gens[0]-1)**2)
+        if not rem and axis:
+            solution = _schur_axis(coeff, axis)
     if solution is None:
         solution = _merge_means(coeff)
     if solution is None and coeff.total_degree() % 2:

@@ -1,5 +1,6 @@
-from typing import TYPE_CHECKING, Dict, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Union
 
+from .cubic import structsos_nary_cubic_symmetric
 from .dense_symmetric import nary_dense_symmetric
 from .linear import structsos_nary_linear
 from .quadratic import structsos_nary_quadratic
@@ -18,8 +19,9 @@ SOLVERS = {
     2: structsos_nary_quadratic,
 }
 
-SOLVERS_SYMMETRIC = {
+SOLVERS_SYMMETRIC: Dict[int, Callable[..., Optional["Expr"]]] = {
     **SOLVERS,
+    3: structsos_nary_cubic_symmetric,
     4: structsos_nary_quartic_symmetric,
 }
 
@@ -27,7 +29,7 @@ SOLVERS_SYMMETRIC = {
 def _structural_sos_nary_symmetric(
     coeff: Union["Poly", Coeff, Dict],
     real: int = 1
-):
+) -> Optional["Expr"]:
     """
     Internal function to solve an n-var homogeneous symmetric polynomial using structural SOS.
     It does not check the homogeneous / cyclic property of the polynomial to save time.
@@ -46,6 +48,7 @@ def _structural_sos_nary_symmetric(
             return solution
     if degree >= 3:
         return nary_dense_symmetric(coeff, real=real)
+    return None
 
 @structsos_extract_factors
 def _structural_sos_nary_general(
