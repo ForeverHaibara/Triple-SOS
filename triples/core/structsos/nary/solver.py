@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Dict, Optional, Union
 
+from .dense_symmetric import nary_dense_symmetric
 from .linear import structsos_nary_linear
 from .quadratic import structsos_nary_quadratic
 from .quartic import structsos_nary_quartic_symmetric
@@ -40,7 +41,11 @@ def _structural_sos_nary_symmetric(
 
     solver = SOLVERS_SYMMETRIC.get(degree)
     if solver is not None:
-        return solver(coeff, real=real)
+        solution = solver(coeff, real=real)
+        if solution is not None:
+            return solution
+    if degree >= 3:
+        return nary_dense_symmetric(coeff, real=real)
 
 @structsos_extract_factors
 def _structural_sos_nary_general(
