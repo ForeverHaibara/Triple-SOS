@@ -1,13 +1,13 @@
 """Vandermonde reduction on equal-variable subspaces of symmetric forms."""
-from functools import lru_cache, partial, reduce
+from functools import lru_cache, partial
 from itertools import combinations, product
 from math import factorial
-from operator import mul
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 from sympy import Add, Mul, prod
-from sympy.polys.rings import PolyRing
 from sympy.utilities.iterables import multiset_permutations, partitions
+
+from ....utils.monomials import generate_partitions
 
 if TYPE_CHECKING:
     from sympy import Expr
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 _Exponents = Tuple[int, ...]
-_Column = Tuple["PolyElement", ...]
+_T = TypeVar("_T")
 _LiftTerms = List[Tuple["PolyElement", "PolyElement"]]
 _EdgeWeights = Dict[Tuple[int, int, _Exponents], Any]
 _SchurFamilies = List[Tuple[int, int, Any]]
@@ -25,8 +25,37 @@ _HookCertificate = Tuple[_EdgeWeights, _SchurFamilies]
 _FaceLift = Tuple["Coeff", Callable[[], "Expr"]]
 
 
+def _vandermonde(xs: Sequence["PolyElement"]) -> "PolyElement":
+    return prod((a-b for a, b in combinations(xs, 2)), xs[0].ring.one)
+
+
+def _nonnegative(coeff: "Coeff", values: Iterable[Any]) -> bool:
+    try:
+        return all(coeff.prove_implicit(v) for v in values)
+    except TypeError:
+        return False
+
+
+def _columns(entries: Sequence[_T], shape: Sequence[int]) -> List[Tuple[_T, ...]]:
+    """Fill a Young diagram down columns from left to right using row lengths `shape`.
+
+    >>> _columns('abcde', (3, 2))
+    [('a', 'b'), ('c', 'd'), ('e',)]
+    """
+    columns = []
+    start = 0
+    for height in range(len(shape), 0, -1):
+        count = shape[height-1] - (shape[height] if height < len(shape) else 0)
+        for _ in range(count):
+            columns.append(tuple(entries[start:start+height]))
+            start += height
+    return columns
+
+
 def _collision_shapes(n: int, degree: int) -> List[Tuple[int, ...]]:
     """List multiplicity partitions whose squared column Vandermondes fit the degree.
+
+    Each box in row `i` contributes `2*i` to the degree, with rows numbered from zero.
 
     >>> _collision_shapes(6, 6)
     [(6,), (5, 1), (4, 2), (4, 1, 1), (3, 3)]
@@ -77,17 +106,15 @@ def _orbit_trace(orbits: "Coeff", shape: Tuple[int, ...]) -> "PolyElement":
 
     Of the six pairs in `(z,z,z,u)`, three give `z**2` and three give `z*u`.
 
-    >>> from sympy import QQ
-    >>> from sympy.polys.rings import ring
+    >>> from sympy.abc import z, u, a, b
     >>> from triples.utils.expressions import Coeff
-    >>> _, z, u, a, b = ring('z,u,a,b', QQ)
-    >>> orbits = _orbit_coeffs(Coeff.new(z*u))
-    >>> _orbit_trace(orbits, (3, 1)).as_expr() == ((z**2 + z*u)/2).as_expr()
+    >>> orbits = _orbit_coeffs(Coeff((z*u).as_poly(z, u, a, b, domain='QQ')))
+    >>> _orbit_trace(orbits, (3, 1)).as_expr() == (z**2 + z*u)/2
     True
-    >>> _orbit_trace(orbits, (1, 1, 1, 1)) == (z*u + z*a + z*b + u*a + u*b + a*b)/6
+    >>> _orbit_trace(orbits, (1, 1, 1, 1)).as_expr() == (z*u + z*a + z*b + u*a + u*b + a*b)/6
     True
     """
-    ring = PolyRing(orbits.gens[:len(shape)], orbits.domain)
+    ring = orbits.domain.poly_ring(*orbits.gens[:len(shape)]).ring
     if all(m == 1 for m in shape):
         # Each exponent vector now occurs equally often. Enumerate its orbit
         # directly instead of allocating all intermediate sampling states.
@@ -126,41 +153,29 @@ def _mean_power_orbits(orbits: "Coeff", value: Any) -> "Coeff":
     return orbits.from_rep(result)
 
 
-def _columns(xs: _Column, shape: Tuple[int, ...]) -> List[_Column]:
-    columns = []
-    start = 0
-    for height in range(len(shape), 0, -1):
-        count = shape[height-1] - (shape[height] if height < len(shape) else 0)
-        for _ in range(count):
-            columns.append(xs[start:start+height])
-            start += height
-    return columns
-
-
-def _vandermonde(xs: Sequence["PolyElement"]) -> "PolyElement":
-    return reduce(mul, (a-b for a, b in combinations(xs, 2)), xs[0].ring.one)
-
-
-def _nonnegative(coeff: "Coeff", values: Iterable[Any]) -> bool:
-    try:
-        return all(coeff.prove_implicit(v) for v in values)
-    except TypeError:
-        return False
-
 
 def _balanced(xs: Sequence["PolyElement"], degree: int) -> "PolyElement":
-    """Average products with exponents differing by at most one."""
+    """Average monomials of the given degree whose exponents differ by at most one.
+
+    >>> from sympy.abc import a, b
+    >>> from triples.utils.expressions import Coeff
+    >>> xs = Coeff((a+b).as_poly(a, b, domain='QQ')).ring.gens
+    >>> _balanced(xs, 3).as_expr() == (a**2*b + a*b**2)/2
+    True
+    """
     q, r = divmod(degree, len(xs))
     ring = xs[0].ring
-    base = prod(xs)**q if q else ring.one
+    base = prod(xs, ring.one)**q if q else ring.one
     if not r:
         return base
     count = factorial(len(xs)) // (factorial(r)*factorial(len(xs)-r))
-    return base * sum((reduce(mul, s, ring.one) for s in combinations(xs, r)),
+    return base * sum((prod(s, ring.one) for s in combinations(xs, r)),
                       ring.zero).quo_ground(count)
 
 
-def _lift_weights(coeff: "Coeff", w: "PolyElement", columns: Sequence[_Column]) -> Iterator[_LiftTerms]:
+def _lift_weights(
+    coeff: "Coeff", w: "PolyElement", columns: Sequence[Tuple["PolyElement", ...]],
+) -> Iterator[_LiftTerms]:
     """Yield lists of (nonnegative weight, square root) matching the face quotient."""
     ring = coeff.ring
     top = columns[0]
@@ -177,7 +192,7 @@ def _lift_weights(coeff: "Coeff", w: "PolyElement", columns: Sequence[_Column]) 
             monomial = w.ring.from_dict({exponent: coeff.domain.one})
             scalar, factors = w.exquo(monomial).sqf_list()
             if scalar > 0 and all(m % 2 == 0 for _, m in factors):
-                root = reduce(mul, (f**(m//2) for f, m in factors), w.ring.one)
+                root = prod((f**(m//2) for f, m in factors), w.ring.one)
                 yield [(embed(monomial).mul_ground(scalar), embed(root))]
 
     if len(top) != 2 or len(columns[-1]) != 1:
@@ -218,8 +233,11 @@ def _lift_weights(coeff: "Coeff", w: "PolyElement", columns: Sequence[_Column]) 
                 yield terms
 
 
-def _face_lifts(coeff: "Coeff", w: "PolyElement", columns: Sequence[_Column]) -> Iterator[_LiftTerms]:
+def _face_lifts(
+    coeff: "Coeff", w: "PolyElement", columns: Sequence[Tuple["PolyElement", ...]],
+) -> Iterator[_LiftTerms]:
     yield from _lift_weights(coeff, w, columns)
+    ring = coeff.ring
     # On a live column of height h the entries are the first h row values.
     # Draw h-previous slots at each new height. Exactly one set of draws
     # covers every row value once; all other choices kill the Vandermonde.
@@ -235,8 +253,8 @@ def _face_lifts(coeff: "Coeff", w: "PolyElement", columns: Sequence[_Column]) ->
             terms = []
             for choice in product(*draws):
                 slots = tuple(x for group in choice for x in group)
-                weight = sum((reduce(mul, (x**i for x, i in zip(slots, e)), coeff.ring.one)
-                              .mul_ground(v) for e, v in tail.items()), coeff.ring.zero)
+                weight = sum((prod((x**i for x, i in zip(slots, e)), ring.one).mul_ground(v)
+                              for e, v in tail.items()), ring.zero)
                 terms.append((weight, _vandermonde(slots)))
             yield terms
     # Split off extra even difference powers shared by equal-height columns.
@@ -252,17 +270,17 @@ def _face_lifts(coeff: "Coeff", w: "PolyElement", columns: Sequence[_Column]) ->
             # Keep the column Vandermondes factored when displaying the proof.
             roots = [_vandermonde(c) for c in columns if len(c) == h]
             q, r = divmod(power, len(roots))
-            common = prod(roots)**q
+            common = prod(roots, ring.one)**q
             count = factorial(len(roots)) // (factorial(r)*factorial(len(roots)-r))
             for terms in _lift_weights(coeff, tail, columns):
-                yield [(weight.quo_ground(count), root*common*prod(subset))
+                yield [(weight.quo_ground(count), root*common*prod(subset, ring.one))
                        for weight, root in terms for subset in combinations(roots, r)]
                 if len(roots) > 1:
                     # The mean squared discriminant plus a variance of column
                     # sums has the same trace. On (b,b) this is V_n / b**2.
-                    sums = [sum(c) for c in columns if len(c) == h]
-                    variance = sum((a-b)**(h*(h-1)) for a, b in combinations(sums, 2))
-                    envelope = sum(x**2 for x in roots)/len(roots) + variance/len(roots)**2
+                    sums = [sum(c, ring.zero) for c in columns if len(c) == h]
+                    variance = sum(((a-b)**(h*(h-1)) for a, b in combinations(sums, 2)), ring.zero)
+                    envelope = sum((x**2 for x in roots), ring.zero)/len(roots) + variance/len(roots)**2
                     # Keep the envelope as an explicit sum of squares at render time.
                     # For even powers it can instead go inside a single square.
                     if power % 2 == 0:
@@ -353,8 +371,9 @@ def _linear_vandermonde_layer(
         root = Mul(*(a-b for a, b in combinations(fixed, 2))) * Add(*(
             Mul(*(a-b for a in fixed)) for b in xs[k-1:]
         ))
-        subset_ray = sym(xs[0]*root**2)/(scale*factorial(k-2)*factorial(q+1))
-        return (coeff.to_sympy(native_margin)*tail_ray + coeff.to_sympy(q*v)*subset_ray)/(n-1)
+        tail_coeff = coeff.to_sympy(native_margin)/(n-1)
+        subset_coeff = coeff.to_sympy(q*v)/((n-1)*scale*factorial(k-2)*factorial(q+1))
+        return tail_coeff*tail_ray + subset_coeff*sym(xs[0]*root**2)
 
     # p*((q+1)s-p): first center the complement at its mean. For each
     # (k+1)-subset its signed Vandermonde cofactors v_i satisfy sum(x_i*v_i)=0.
@@ -366,7 +385,8 @@ def _linear_vandermonde_layer(
     common = Mul(*(a-b for a, b in combinations(xs[2:k+1], 2)))
     difference = Mul(*(xs[1]-a for a in xs[2:k+1])) - Mul(*(xs[0]-a for a in xs[2:k+1]))
     numerator += k*q*(q+1)*sym(xs[0]*xs[1]*(common*difference)**2)/2
-    return coeff.to_sympy(u)*tail_ray + coeff.to_sympy(v)*numerator/(scale*mass*(s+tail))
+    lifted_coeff = factorial(n-1)*coeff.to_sympy(v)/(scale*mass)
+    return coeff.to_sympy(u)*tail_ray + lifted_coeff*numerator/sym(xs[0])
 
 
 def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr"]:
@@ -382,9 +402,10 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
 
     def candidates(shape: Tuple[int, ...], w: "PolyElement") -> Iterator[_FaceLift]:
         k = len(shape)
-        xs = orbits.ring.gens
+        ring = orbits.ring
+        xs = ring.gens
         columns = _columns(xs, shape)
-        kernel = prod(_vandermonde(c) for c in columns)
+        kernel = prod((_vandermonde(c) for c in columns), ring.one)
         # Number of permutations that survive on this face.
         mass = prod(factorial(len(c)) for c in columns)*prod(map(factorial, shape))
 
@@ -394,13 +415,13 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
             return orbits.symmetric_sum(vand**2*weight)/mass
 
         for terms in _face_lifts(orbits, w, columns):
-            seed = kernel**2 * sum((a*b**2 for a, b in terms), orbits.ring.zero)
+            seed = kernel**2 * sum((a*b**2 for a, b in terms), ring.zero)
             block = _orbit_coeffs(orbits.from_rep(seed.mul_ground(factorial(n)).quo_ground(mass)))
             yield block, partial(render_columns, terms)
 
         if k == 1 and degree > 1 and orbits.domain.is_Field and _nonnegative(orbits, w.values()):
             value = w.LC
-            mean = Add(*orbits.gens)/n
+            mean = orbits.symmetric_sum(orbits.gens[0])/factorial(n)
             yield _mean_power_orbits(orbits, value), lambda: orbits.to_sympy(value)*mean**degree
 
         if k >= 2 and shape[1] == 1 and degree == k*(k-1)+1:
@@ -408,13 +429,13 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
             zero = orbits.domain.zero
             u = w.get((1,)+(0,)*(k-1), zero)
             v = w.get((0,1)+(0,)*(k-2), zero)
-            if w == ts[0]*u + sum(ts[1:])*v:
+            if w == ts[0]*u + sum(ts[1:], w.ring.zero)*v:
                 term = _linear_vandermonde_layer(
                     orbits, k, u, v, allow_multipliers=allow_multipliers,
                 )
                 if term is not None:
                     q = n-k
-                    weight = (u-v)*sum(xs[k:]) + q*v*sum(xs[:k])
+                    weight = (u-v)*sum(xs[k:], ring.zero) + q*v*sum(xs[:k], ring.zero)
                     seed = (kernel**2 * weight).mul_ground(factorial(n)).quo_ground(q*mass)
                     yield _orbit_coeffs(orbits.from_rep(seed)), lambda: term
 
@@ -437,8 +458,8 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
                 continue
             face_ring = face.ring
             ts = face_ring.gens
-            divisor = reduce(mul, ((ts[i]-ts[j])**(2*shape[j])
-                                   for i, j in combinations(range(len(ts)), 2)), face_ring.one)
+            divisor = prod(((ts[i]-ts[j])**(2*shape[j]) for i, j in combinations(range(len(ts)), 2)),
+                           face_ring.one)
             w, rem = face.div(divisor)
             if rem:
                 return None
@@ -468,19 +489,21 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
 
 
 def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[_HookCertificate]:
-    """Split coordinates in the basis `C_1, ..., C_(L-2), D_(L-1)`.
+    """Express a hook combination using nonnegative first and second differences.
 
-    Since `D_s = D_(L-1) + C_s + ... + C_(L-2)`, its cumulative
-    coefficient can reach the suffix minimum of the input coordinates.
-    For rational coefficients this minimizes the use of each second difference.
+    In degree `d` with `n` variables, let `H_s` be the permutation average
+    of a monomial with exponents `(d-s+1, 1, ..., 1)` on `s` slots. Set `D_s = H_s-H_(s+1)`,
+    `C_s = D_s-D_(s+1)` and `L = min(d,n)`. The input lists coefficients in
+    the basis `C_1, ..., C_(L-2), D_(L-1)`. Suffix minima give the cumulative
+    coefficients of `D_s` and minimize the rational coefficients of `C_s`.
 
     The coordinates `(3, 1, 2)` give `D_1 + D_3 + 2*C_1` in degree four.
 
     >>> from sympy import QQ
-    >>> from sympy.polys.rings import ring
+    >>> from sympy.abc import a, b, c, d
     >>> from triples.utils.expressions import Coeff
-    >>> _, a, b, c, d = ring('a,b,c,d', QQ)
-    >>> edges, families = _hook_split(Coeff.new(a**4), [QQ(3), QQ(1), QQ(2)])
+    >>> coeff = Coeff((a**4).as_poly(a, b, c, d, domain='QQ'))
+    >>> edges, families = _hook_split(coeff, [QQ(3), QQ(1), QQ(2)])
     >>> edges == {(4, 0, ()): 1, (2, 0, (1, 1)): 1}
     True
     >>> families == [(2, 0, QQ(1, 6))]
@@ -517,10 +540,12 @@ def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[_HookCer
 def _hook_from_axis(
     orbits: "Coeff", quotient: "PolyElement",
 ) -> Optional[Tuple["Coeff", _HookCertificate]]:
-    """Read the hook coordinates from the singleton-axis quotient in `(z,u)`.
+    """Read hook coefficients from the singleton-axis quotient in `(z,u)`.
 
-    Each `C_s` gives a distinct monomial. The last first difference gives
-    all remaining monomials with one common coefficient.
+    The axis has one singleton value `u` and repeated value `z`. After
+    removing `(u-z)**2`, each second difference of hook averages gives a
+    distinct monomial. The last first difference gives the remaining
+    monomials with one common coefficient.
     """
     n, d = orbits.nvars, orbits.total_degree()
     length = min(n, d)
@@ -556,8 +581,9 @@ def _hook_needs_variance(families: _SchurFamilies) -> bool:
 def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
     """Certify a positive combination of complement-weighted Schur sums using one variance.
 
-    Each triple `(m, j, scale)` weights the ternary Schur sum of exponent `m`
-    by the elementary symmetric polynomial of degree `j` outside its three slots.
+    Each triple `(m, j, scale)` scales a sum over triples of slots `T`. Each
+    summand is a ternary Schur form of exponent `m` in the three slots of `T`,
+    weighted by the elementary symmetric polynomial of degree `j` outside `T`.
     Transfer this weight to the complement of a single marked vertex `a`.
     The transfer difference uses two disjoint squared edges. Multiplying the
     marked-vertex sum by the variance gives squares with roots `(a-b)*(a-c)`
@@ -569,27 +595,23 @@ def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
     """
     n = coeff.nvars
     N = n-1
-    xs = coeff.ring.gens
+    ring = coeff.ring
+    xs = ring.gens
     a, b, c = xs[:3]
 
     @lru_cache(None)
     def elementary(start: int, j: int) -> "PolyElement":
         if j < 0 or j > n-start:
-            return coeff.ring.zero
-        return sum((reduce(mul, t, coeff.ring.one) for t in combinations(xs[start:], j)),
-                   coeff.ring.zero)
+            return ring.zero
+        return sum((prod(t, ring.one) for t in combinations(xs[start:], j)), ring.zero)
 
     @lru_cache(None)
     def complete(size: int, m: int) -> "PolyElement":
         if m < 0:
-            return coeff.ring.zero
-        if not m:
-            return coeff.ring.one
-        if size == 1:
-            return a**m
-        if size == 2:
-            return sum((a**i*b**(m-i) for i in range(m+1)), coeff.ring.zero)
-        return sum((complete(2, m-i)*c**i for i in range(m+1)), coeff.ring.zero)
+            return ring.zero
+        padding = (0,)*(n-size)
+        powers = generate_partitions(size, m, equal=True)
+        return ring.from_dict(dict.fromkeys((p+padding for p in powers), coeff.domain.one))
 
     native: Dict["PolyElement", "PolyElement"] = {}
     lifted: Dict["PolyElement", "PolyElement"] = {}
@@ -619,7 +641,7 @@ def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
         single = scale*(N-j)*(N-j-1)/den
         weight = single*a**m*elementary(1, j)
         add(lifted, (a-b)*(a-c), N*weight, 2*factorial(n-3))
-        add(lifted, (b-c)*sum(a-x for x in xs[3:]), weight, 4*factorial(n-3))
+        add(lifted, (b-c)*sum((a-x for x in xs[3:]), ring.zero), weight, 4*factorial(n-3))
         divided = outside*complete(3, m-2)
         if j:
             middle = (a+b+c)*complete(3, m-2)-complete(3, m-1)
@@ -635,8 +657,8 @@ def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
 
     result = render(native)
     if lifted:
-        variance = coeff.symmetric_sum((coeff.gens[0]-coeff.gens[1])**2)/(2*factorial(n-2))
-        result += render(lifted)/variance
+        variance_sum = coeff.symmetric_sum((coeff.gens[0]-coeff.gens[1])**2)
+        result += 2*factorial(n-2)*render(lifted)/variance_sum
     return result
 
 
@@ -719,13 +741,14 @@ def _render_hook(coeff: "Coeff", certificate: _HookCertificate) -> "Expr":
     # Pair opposite orientations of a transfer (i,j) -> (i-1,j+1).
     # Its difference is half the average of (a-b)^2 times this pair weight.
     edges, families = certificate
-    n, xs = coeff.nvars, coeff.ring.gens
+    n, ring = coeff.nvars, coeff.ring
+    xs = ring.gens
     a, b = xs[:2]
     pair_weight = coeff.ring.zero
     for (i, j, tail), v in edges.items():
         m = i-j-2
-        quotient = sum(a**l*b**(m-l) for l in range(m+1))
-        untouched = prod(x**p for x, p in zip(xs[2:], tail))
+        quotient = sum((a**l*b**(m-l) for l in range(m+1)), ring.zero)
+        untouched = prod((x**p for x, p in zip(xs[2:], tail)), ring.one)
         pair_weight += (quotient*(a*b)**j*untouched).mul_ground(v)
     proof = _schur_sum(coeff, families) if families else Add()
     if pair_weight:
@@ -752,7 +775,7 @@ def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
         if weight:
             terms.append((k, weight))
         # Build the next face by equalizing just these two coordinates.
-        ring = PolyRing(face.ring.symbols[1:], coeff.domain)
+        ring = coeff.domain.poly_ring(*face.ring.symbols[1:]).ring
         values: Dict[_Exponents, Any] = {}
         for (i, j, *tail), value in face.items():
             key = (i+j,) + tuple(tail)
@@ -772,8 +795,8 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     """Match successive equal-variable restrictions of a homogeneous symmetric form.
 
     First try differences of hook monomial averages, grouped by support size.
-    First differences give weighted pair squares; all second differences
-    share the same variance multiplier in the Schur certificate.
+    First differences give weighted pair squares. Second differences that
+    need a multiplier share the same variance sum in the Schur certificate.
 
     Process multiplicities in increasing order of the degree of their column
     Vandermonde square. A block of shape `lambda` vanishes on every shape it
@@ -783,6 +806,9 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     The singleton-axis quotient can also be lifted using hook differences.
     Subtract the permutation average in monomial-orbit coordinates. A zero
     residual certifies the identity on the entire space.
+
+    A final sweep can use the multiplier `p_1 = sum(x_i)`, which is positive
+    away from the origin in the nonnegative orthant.
 
     Examples
     --------
@@ -821,10 +847,10 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
         return _render_hook(orbits, hook)
     if solution is None:
         solution = _merge_means(coeff)
-    if solution is None and degree % 2:
+    if solution is None:
         linear = sum(coeff.ring.gens, coeff.ring.zero)
         multiplied = _orbit_coeffs(coeff.from_rep(coeff.rep*linear))
         solution = _sweep(multiplied, allow_multipliers=False)
         if solution is not None:
-            return solution/linear.as_expr()
+            return factorial(coeff.nvars-1)*solution/coeff.symmetric_sum(coeff.gens[0])
     return solution
