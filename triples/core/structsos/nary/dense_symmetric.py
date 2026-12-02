@@ -17,14 +17,12 @@ if TYPE_CHECKING:
 
 
 _Exponents = Tuple[int, ...]
-# The scalar type depends on the SymPy coefficient domain.
-_OrbitCoeffs = Dict[_Exponents, Any]
 _Column = Tuple["PolyElement", ...]
 _LiftTerms = List[Tuple["PolyElement", "PolyElement"]]
 _EdgeWeights = Dict[Tuple[int, int, _Exponents], Any]
 _SchurFamilies = List[Tuple[int, int, Any]]
 _HookCertificate = Tuple[_EdgeWeights, _SchurFamilies]
-_FaceLift = Tuple[_OrbitCoeffs, Callable[[], "Expr"]]
+_FaceLift = Tuple["Coeff", Callable[[], "Expr"]]
 
 
 def _collision_shapes(n: int, degree: int) -> List[Tuple[int, ...]]:
@@ -50,33 +48,51 @@ def _collision_shapes(n: int, degree: int) -> List[Tuple[int, ...]]:
     return [p for _, p in shapes]
 
 
-def _orbit_coeffs(poly: "PolyElement") -> _OrbitCoeffs:
-    """Coefficients in the basis of permutation *averages* of monomials."""
-    result: _OrbitCoeffs = {}
-    zero = poly.ring.domain.zero
-    for powers, value in poly.items():
-        key = tuple(sorted((j for j in powers if j), reverse=True))
+def _orbit_coeffs(coeff: "Coeff") -> "Coeff":
+    """Store each permutation average's coefficient under its sorted exponents.
+
+    The exponent tuples keep one slot per generator. The resulting `Coeff`
+    records a coefficient vector in the orbit basis. Use `_orbit_trace` to
+    recover its polynomial value on a face.
+    """
+    result = coeff.ring.zero
+    zero = coeff.domain.zero
+    for powers, value in coeff.items():
+        key = tuple(sorted(powers, reverse=True))
         result[key] = result.get(key, zero) + value
-    return {k: v for k, v in result.items() if v}
+    result.strip_zero()
+    return coeff.from_rep(result)
 
 
-def _orbit_trace(orbits: _OrbitCoeffs, shape: Tuple[int, ...], ring: PolyRing) -> "PolyElement":
+def _orbit_terms(orbits: "Coeff") -> Iterator[Tuple[_Exponents, Any]]:
+    """Yield orbit exponents restricted to the slots with positive powers."""
+    for powers, value in orbits.items():
+        if powers and powers[-1] == 0:
+            powers = powers[:powers.index(0)]
+        yield powers, value
+
+
+def _orbit_trace(orbits: "Coeff", shape: Tuple[int, ...]) -> "PolyElement":
     """Restrict a permutation average by drawing its marked slots without replacement.
 
     Of the six pairs in `(z,z,z,u)`, three give `z**2` and three give `z*u`.
 
     >>> from sympy import QQ
     >>> from sympy.polys.rings import ring
-    >>> R, z, u = ring('z,u', QQ)
-    >>> _orbit_trace({(1, 1): QQ.one}, (3, 1), R) == (z**2 + z*u)/2
+    >>> from triples.utils.expressions import Coeff
+    >>> _, z, u, a, b = ring('z,u,a,b', QQ)
+    >>> orbits = _orbit_coeffs(Coeff.new(z*u))
+    >>> _orbit_trace(orbits, (3, 1)).as_expr() == ((z**2 + z*u)/2).as_expr()
+    True
+    >>> _orbit_trace(orbits, (1, 1, 1, 1)) == (z*u + z*a + z*b + u*a + u*b + a*b)/6
     True
     """
+    ring = PolyRing(orbits.gens[:len(shape)], orbits.domain)
     if all(m == 1 for m in shape):
         # Each exponent vector now occurs equally often. Enumerate its orbit
         # directly instead of allocating all intermediate sampling states.
         terms: Dict[_Exponents, Any] = {}
-        for key, v in orbits.items():
-            powers = key + (0,)*(len(shape)-len(key))
+        for powers, v in orbits.items():
             stabilizer = prod(factorial(powers.count(i)) for i in set(powers))
             value = v*stabilizer/factorial(len(shape))
             terms.update((tuple(k), value) for k in multiset_permutations(powers))
@@ -93,20 +109,21 @@ def _orbit_trace(orbits: _OrbitCoeffs, shape: Tuple[int, ...], ring: PolyRing) -
                 result += count * ring.gens[i]**powers[0] * draw(powers[1:], rest)
         return result.quo_ground(sum(counts))
 
-    return sum((draw(key, shape).mul_ground(v) for key, v in orbits.items()), ring.zero)
+    return sum((draw(key, shape).mul_ground(v) for key, v in _orbit_terms(orbits)), ring.zero)
 
 
-def _mean_power_orbits(n: int, degree: int, value: Any) -> _OrbitCoeffs:
+def _mean_power_orbits(orbits: "Coeff", value: Any) -> "Coeff":
     """Orbit coefficients of a power of the mean, by counting ordered draws."""
-    result: _OrbitCoeffs = {}
+    n, degree = orbits.nvars, orbits.total_degree()
+    result = orbits.ring.zero
     n_factorial, degree_factorial = factorial(n), factorial(degree)
     denominator = n**degree
     for parts in partitions(degree, m=n):
         key = tuple(p for p in sorted(parts, reverse=True) for _ in range(parts[p]))
         orders = degree_factorial // prod(factorial(p)**count for p, count in parts.items())
         placements = n_factorial // (factorial(n-len(key))*prod(map(factorial, parts.values())))
-        result[key] = value*(orders*placements)/denominator
-    return result
+        result[key+(0,)*(n-len(key))] = value*(orders*placements)/denominator
+    return orbits.from_rep(result)
 
 
 def _columns(xs: _Column, shape: Tuple[int, ...]) -> List[_Column]:
@@ -259,21 +276,22 @@ def _face_lifts(coeff: "Coeff", w: "PolyElement", columns: Sequence[_Column]) ->
                                for weight, root in terms for x, den in squares]
 
 
-def _negative_binary_value(coeff: "Coeff", residual: _OrbitCoeffs) -> bool:
+def _negative_binary_value(orbits: "Coeff") -> bool:
     """Check the exact margin at vectors with j ones and n-j zeros."""
-    if not coeff.is_rational:
+    if not orbits.is_rational:
         return False
+    zero = orbits.domain.zero
     totals: Dict[int, Any] = {}
-    for key, v in residual.items():
-        totals[len(key)] = totals.get(len(key), coeff.domain.zero) + v
-    n = coeff.nvars
-    support = max(totals)
+    for key, v in _orbit_terms(orbits):
+        totals[len(key)] = totals.get(len(key), zero) + v
+    n = orbits.nvars
+    support = max(totals, default=0)
     for j in range(n+1):
-        probability = coeff.domain.one
-        value = totals.get(0, coeff.domain.zero)
+        probability = orbits.domain.one
+        value = totals.get(0, zero)
         for s in range(1, min(j, support)+1):
             probability = probability*(j-s+1)/(n-s+1)
-            value += probability*totals.get(s, coeff.domain.zero)
+            value += probability*totals.get(s, zero)
         if value < 0:
             return True
     return False
@@ -351,9 +369,7 @@ def _linear_vandermonde_layer(
     return coeff.to_sympy(u)*tail_ray + coeff.to_sympy(v)*numerator/(scale*mass*(s+tail))
 
 
-def _sweep(
-    coeff: "Coeff", residual: Optional[_OrbitCoeffs] = None, *, allow_multipliers: bool = True,
-) -> Optional["Expr"]:
+def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr"]:
     """Subtract certified blocks in normalized monomial-orbit coordinates.
 
     Each column of height `h` contains the first `h` row values on every live
@@ -361,12 +377,12 @@ def _sweep(
     gives exactly the prescribed trace. Backtrack if the remaining orbit
     coefficients cannot be certified on subsequent faces.
     """
-    n, degree = coeff.nvars, coeff.total_degree()
+    n, degree = orbits.nvars, orbits.total_degree()
     shapes = _collision_shapes(n, degree)
 
     def candidates(shape: Tuple[int, ...], w: "PolyElement") -> Iterator[_FaceLift]:
         k = len(shape)
-        xs = coeff.ring.gens
+        xs = orbits.ring.gens
         columns = _columns(xs, shape)
         kernel = prod(_vandermonde(c) for c in columns)
         # Number of permutations that survive on this face.
@@ -375,51 +391,51 @@ def _sweep(
         def render_columns(terms: _LiftTerms) -> "Expr":
             vand = Mul(*(a.as_expr()-b.as_expr() for c in columns for a, b in combinations(c, 2)))
             weight = Add(*(a.as_expr()*b.as_expr().factor()**2 for a, b in terms))
-            return coeff.symmetric_sum(vand**2*weight)/mass
+            return orbits.symmetric_sum(vand**2*weight)/mass
 
-        for terms in _face_lifts(coeff, w, columns):
-            seed = kernel**2 * sum((a*b**2 for a, b in terms), coeff.ring.zero)
-            block = _orbit_coeffs(seed.mul_ground(factorial(n)).quo_ground(mass))
+        for terms in _face_lifts(orbits, w, columns):
+            seed = kernel**2 * sum((a*b**2 for a, b in terms), orbits.ring.zero)
+            block = _orbit_coeffs(orbits.from_rep(seed.mul_ground(factorial(n)).quo_ground(mass)))
             yield block, partial(render_columns, terms)
 
-        if k == 1 and degree > 1 and coeff.domain.is_Field and _nonnegative(coeff, w.values()):
+        if k == 1 and degree > 1 and orbits.domain.is_Field and _nonnegative(orbits, w.values()):
             value = w.LC
-            mean = Add(*coeff.gens)/n
-            yield _mean_power_orbits(n, degree, value), lambda: coeff.to_sympy(value)*mean**degree
+            mean = Add(*orbits.gens)/n
+            yield _mean_power_orbits(orbits, value), lambda: orbits.to_sympy(value)*mean**degree
 
         if k >= 2 and shape[1] == 1 and degree == k*(k-1)+1:
             ts = w.ring.gens
-            zero = coeff.domain.zero
+            zero = orbits.domain.zero
             u = w.get((1,)+(0,)*(k-1), zero)
             v = w.get((0,1)+(0,)*(k-2), zero)
             if w == ts[0]*u + sum(ts[1:])*v:
                 term = _linear_vandermonde_layer(
-                    coeff, k, u, v, allow_multipliers=allow_multipliers,
+                    orbits, k, u, v, allow_multipliers=allow_multipliers,
                 )
                 if term is not None:
                     q = n-k
                     weight = (u-v)*sum(xs[k:]) + q*v*sum(xs[:k])
                     seed = (kernel**2 * weight).mul_ground(factorial(n)).quo_ground(q*mass)
-                    yield _orbit_coeffs(seed), lambda: term
+                    yield _orbit_coeffs(orbits.from_rep(seed)), lambda: term
 
         if shape == (n-1, 1) and degree > 2:
-            lifted = _hook_from_axis(coeff, w)
+            lifted = _hook_from_axis(orbits, w)
             if lifted is not None:
                 block, certificate = lifted
                 if allow_multipliers or not _hook_needs_variance(certificate[1]):
-                    yield block, partial(_render_hook, coeff, certificate)
+                    yield block, partial(_render_hook, orbits, certificate)
 
-    def visit(start: int, residual: _OrbitCoeffs) -> Optional[List["Expr"]]:
-        if not residual:
+    def visit(start: int, residual: "Coeff") -> Optional[List["Expr"]]:
+        if residual.is_zero:
             return []
-        if _negative_binary_value(coeff, residual):
+        if _negative_binary_value(residual):
             return None
         for index in range(start, len(shapes)):
             shape = shapes[index]
-            face_ring = PolyRing(coeff.gens[:len(shape)], coeff.domain)
-            face = _orbit_trace(residual, shape, face_ring)
+            face = _orbit_trace(residual, shape)
             if not face:
                 continue
+            face_ring = face.ring
             ts = face_ring.gens
             divisor = reduce(mul, ((ts[i]-ts[j])**(2*shape[j])
                                    for i, j in combinations(range(len(ts)), 2)), face_ring.one)
@@ -427,32 +443,27 @@ def _sweep(
             if rem:
                 return None
             if len(shape) == n:
-                lower = w.as_expr() if _nonnegative(coeff, w.values()) else _sweep(
-                    coeff.from_rep(w), allow_multipliers=allow_multipliers,
+                lower = w.as_expr() if _nonnegative(orbits, w.values()) else _sweep(
+                    _orbit_coeffs(orbits.from_rep(w)), allow_multipliers=allow_multipliers,
                 )
                 if lower is None:
                     return None
-                vand = Mul(*(a-b for a, b in combinations(coeff.gens, 2)))
+                vand = Mul(*(a-b for a, b in combinations(orbits.gens, 2)))
                 return [vand**2*lower]
             seen = set()
             for block, render in candidates(shape, w):
-                key = frozenset(block.items())
+                key = block.rep
                 if key in seen:
                     continue
                 seen.add(key)
-                rest = residual.copy()
-                for exp, value in block.items():
-                    rest[exp] = rest.get(exp, coeff.domain.zero)-value
-                    if not rest[exp]:
-                        del rest[exp]
-                proof = visit(index+1, rest)
+                proof = visit(index+1, residual-block)
                 if proof is not None:
                     proof.append(render())
                     return proof
             return None
         return None
 
-    proof = visit(0, _orbit_coeffs(coeff.rep) if residual is None else residual)
+    proof = visit(0, orbits)
     return Add(*proof) if proof is not None else None
 
 
@@ -504,34 +515,34 @@ def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[_HookCer
 
 
 def _hook_from_axis(
-    coeff: "Coeff", quotient: "PolyElement",
-) -> Optional[Tuple[_OrbitCoeffs, _HookCertificate]]:
+    orbits: "Coeff", quotient: "PolyElement",
+) -> Optional[Tuple["Coeff", _HookCertificate]]:
     """Read the hook coordinates from the singleton-axis quotient in `(z,u)`.
 
     Each `C_s` gives a distinct monomial. The last first difference gives
     all remaining monomials with one common coefficient.
     """
-    n, d = coeff.nvars, coeff.total_degree()
+    n, d = orbits.nvars, orbits.total_degree()
     length = min(n, d)
-    zero = coeff.domain.zero
+    zero = orbits.domain.zero
     values = [quotient.get((j, d-2-j), zero) for j in range(d-1)]
     if any(v != values[length-2] for v in values[length-1:]):
         return None
     coordinates = [n*v for v in values[:length-1]]
-    certificate = _hook_split(coeff, coordinates)
+    certificate = _hook_split(orbits, coordinates)
     if certificate is None:
         return None
 
-    block: _OrbitCoeffs = {}
+    block = orbits.ring.zero
     previous = prefix = zero
     for j, value in enumerate(coordinates):
         next_prefix = value-previous
         if next_prefix != prefix:
-            block[(d-j,)+(1,)*j] = next_prefix-prefix
+            block[(d-j,)+(1,)*j+(0,)*(n-j-1)] = next_prefix-prefix
         previous, prefix = value, next_prefix
     if prefix:
-        block[(d-length+1,)+(1,)*(length-1)] = -prefix
-    return block, certificate
+        block[(d-length+1,)+(1,)*(length-1)+(0,)*(n-length)] = -prefix
+    return orbits.from_rep(block), certificate
 
 
 def _schur_needs_variance(m: int, j: int) -> bool:
@@ -629,7 +640,7 @@ def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
     return result
 
 
-def _hook_differences(coeff: "Coeff", orbits: _OrbitCoeffs) -> Optional[_HookCertificate]:
+def _hook_differences(orbits: "Coeff") -> Optional[_HookCertificate]:
     """Reduce signed monomial averages to first and second differences of hooks.
 
     In degree `d` let `H_s` be the orbit average with exponents
@@ -648,15 +659,15 @@ def _hook_differences(coeff: "Coeff", orbits: _OrbitCoeffs) -> Optional[_HookCer
 
     => 3125(a6+b6+c6+d6+e6+f6-6abcdef)-(a+b+c+d+e+f)6+46656abcdef
     """
-    n, d = coeff.nvars, coeff.total_degree()
-    if d < 3 or not coeff.is_rational or sum(orbits.values()):
+    n, d = orbits.nvars, orbits.total_degree()
+    if d < 3 or not orbits.is_rational or sum(orbits.rep.values(), orbits.domain.zero):
         return None
     length = min(d, n)
     terminal = d-length+1
-    zero = coeff.domain.zero
+    zero = orbits.domain.zero
     hooks = [zero]*(length+1)
     nonhooks = []
-    for powers, v in orbits.items():
+    for powers, v in _orbit_terms(orbits):
         s = len(powers)
         if s == 1 or powers[1] == 1:
             hooks[s] += v
@@ -674,7 +685,7 @@ def _hook_differences(coeff: "Coeff", orbits: _OrbitCoeffs) -> Optional[_HookCer
         prefix += value
         coordinate += prefix
         coordinates.append(coordinate)
-    certificate = _hook_split(coeff, coordinates)
+    certificate = _hook_split(orbits, coordinates)
     if certificate is None:
         return None
     edges, _ = certificate
@@ -799,20 +810,21 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     """
     if coeff.nvars < 3:
         return None
-    orbits = _orbit_coeffs(coeff.rep)
+    orbits = _orbit_coeffs(coeff)
     degree = coeff.total_degree()
-    hook = _hook_differences(coeff, orbits) if degree > 3 else None
+    hook = _hook_differences(orbits) if degree > 3 else None
     if hook is not None and not _hook_needs_variance(hook[1]):
-        return _render_hook(coeff, hook)
+        return _render_hook(orbits, hook)
     # An available variance certificate can wait for an original-degree sweep.
-    solution = _sweep(coeff, orbits, allow_multipliers=hook is None)
+    solution = _sweep(orbits, allow_multipliers=hook is None)
     if solution is None and hook is not None:
-        return _render_hook(coeff, hook)
+        return _render_hook(orbits, hook)
     if solution is None:
         solution = _merge_means(coeff)
     if solution is None and degree % 2:
         linear = sum(coeff.ring.gens, coeff.ring.zero)
-        solution = _sweep(coeff.from_rep(coeff.rep*linear), allow_multipliers=False)
+        multiplied = _orbit_coeffs(coeff.from_rep(coeff.rep*linear))
+        solution = _sweep(multiplied, allow_multipliers=False)
         if solution is not None:
             return solution/linear.as_expr()
     return solution
