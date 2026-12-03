@@ -1,6 +1,6 @@
-from typing import TYPE_CHECKING, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
 
-from sympy import QQ, ZZ, Add, FiniteField, Poly, prod, sqrt
+from sympy import QQ, ZZ, Add, Expr, FiniteField, Poly, prod, sqrt
 from sympy.combinatorics.named_groups import CyclicGroup
 from sympy.external.gmpy import sqrt as isqrt
 from sympy.ntheory import factorint, nextprime, sqrt_mod
@@ -17,8 +17,6 @@ from ....utils.monomials import (
 from ....utils.polytools import FLINT_VERSION, dmp_gf_factor, poly_sqrt
 
 if TYPE_CHECKING:
-    from sympy import Expr
-
     from ....utils.expressions import Coeff
 
 
@@ -782,11 +780,24 @@ def _sqf_complex_factorizable_fp(poly: Poly, p: Optional[int]=None):
 #
 #####################################################################
 
+def _partial_symmetric_coefficient(coeff: 'Coeff', value: Any) -> Optional[Expr]:
+    """Use the coefficient order's proof, including any parameter weights."""
+    try:
+        proof = coeff.prove(value)
+    except TypeError:
+        return None
+    return proof if proof is None or isinstance(proof, Expr) else coeff.to_sympy(proof)
+
+
 @structsos_reorder_symmetry(groups=(2, 1))
 def structsos_ternary_dense_partial_symmetric(coeff: 'Coeff', real=1):
     """
     Solve a homogeneous 3-var inequality `f(a,b,c) >= 0` where
     `f(a, b, c) == f(b, a, c)`.
+
+    Over composite domains, coefficient signs and proofs are supplied by
+    the partial order on `coeff`, which the pair-square construction uses
+    for its weights. The axis subtractors require a scalar domain.
 
     Examples
     --------
@@ -795,11 +806,25 @@ def structsos_ternary_dense_partial_symmetric(coeff: 'Coeff', real=1):
     => (a2+b2+2c2)3-4(2abc+(a+b)c2)2
 
     => s(a4(a-b)(a-c))+2a4(a-c)2+2b4(b-c)2
+
+    => (a+b)((a-b)4-2ab(a-b)2+2a2b2)+c(a-b)4
     """
-    wrap = coeff.wrap
-    if all(wrap(v) >= 0 for v in coeff.coeffs()):
-        return coeff.as_poly().as_expr()
+    terms = []
+    for powers, value in coeff.rep.items():
+        proof = _partial_symmetric_coefficient(coeff, value)
+        if proof is None:
+            break
+        terms.append(proof*prod(x**k for x, k in zip(coeff.gens, powers)))
+    else:
+        return Add(*terms)
     if coeff.total_degree() <= 1:
+        return None
+
+    solution = _ternary_dense_partial_symmetric_pair_squares(coeff)
+    if solution is not None:
+        return solution
+    # The axis subtractors need scalar comparisons and integer quotients.
+    if coeff.domain.is_Composite:
         return None
 
     a, b, c = coeff.gens
@@ -823,6 +848,64 @@ def structsos_ternary_dense_partial_symmetric(coeff: 'Coeff', real=1):
         sol = _ternary_dense_partial_symmetric_ord4(coeff.from_poly(remain))
         if sol is not None:
             return subtractor + sol
+
+
+def _ternary_dense_partial_symmetric_pair_squares(coeff: 'Coeff') -> Optional[Expr]:
+    """At each power of c, lift the binary form in a, b into pair squares.
+
+    Use the basis `(a-b)**2, a*b`, with an extra factor `a+b` in odd
+    degree. Evaluate at a=b and divide by `(a-b)**2` to read each layer.
+    For a quadratic in the two basis variables, also try completing its square.
+    """
+    a, b, c = coeff.gens
+    domain = coeff.domain
+    ring = domain.poly_ring(a, b).ring
+    u, v = ring.gens
+    divisor = (u-v)**2
+    difference, pair_product = (a-b)**2, a*b
+    blocks: Dict[int, Dict[Tuple[int, ...], Any]] = {}
+    for (i, j, k), value in coeff.rep.items():
+        blocks.setdefault(k, {})[i, j] = value
+
+    terms = []
+    degree = coeff.total_degree()
+    for power, block in blocks.items():
+        binary = ring.from_dict(block)
+        half, odd = divmod(degree-power, 2)
+        values = []
+        for k in range(half, -1, -1):
+            diagonal = sum(binary.values(), domain.zero)/(1+odd)
+            values.append(diagonal)
+            if k:
+                center = ring.term_new((k, k), diagonal)
+                if odd:
+                    center *= u+v
+                binary, rem = (binary-center).div(divisor)
+                if rem:
+                    return None
+
+        factor = c**power*(a+b)**odd
+        proofs = [_partial_symmetric_coefficient(coeff, x) for x in values]
+        if any(x is None for x in proofs):
+            if half != 2:
+                return None
+            constant, mixed, leading = values
+            leading_proof = proofs[2]
+            if not leading or leading_proof is None:
+                return None
+            # A polynomial coefficient ring only allows an exact shift.
+            shift, rem = domain.div(mixed, 2*leading)
+            if rem:
+                return None
+            remainder = _partial_symmetric_coefficient(coeff, constant-mixed*shift/2)
+            if remainder is None:
+                return None
+            terms.append(factor*(leading_proof*(difference+coeff.to_sympy(shift)*pair_product)**2
+                                 + remainder*pair_product**2))
+        else:
+            terms.append(factor*Add(*(value*difference**i*pair_product**(half-i)
+                                      for i, value in enumerate(proofs) if value is not None)))
+    return Add(*terms)
 
 
 def _get_ternary_dense_partial_symmetric_default_subtractor(coeff: 'Coeff', rem: Poly) -> list:

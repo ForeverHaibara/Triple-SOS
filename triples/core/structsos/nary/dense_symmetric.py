@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List,
 from sympy import Add, Mul, prod
 from sympy.utilities.iterables import multiset_permutations, partitions
 
+from ....utils.expressions import SymmetricSum
+from ....utils.expressions.coeff import PartialOrder, PartialOrderElement
 from ....utils.monomials import generate_partitions
 
 if TYPE_CHECKING:
@@ -756,12 +758,150 @@ def _render_hook(coeff: "Coeff", certificate: _HookCertificate) -> "Expr":
     return proof
 
 
+def _pair_weight(coeff: "Coeff", weight: "PolyElement") -> Optional["Expr"]:
+    """Send a pair-symmetric weight to the ternary partial-symmetry solver.
+
+    Keep the first three variables as generators. Group by their homogeneous
+    degree, with the remaining variables in a polynomial coefficient domain.
+
+    >>> from sympy.abc import a, b, c, d, e
+    >>> from triples.utils.expressions import Coeff
+    >>> f = (d+e)*(a+b)*(2*c-a-b)**2
+    >>> coeff = Coeff(f.as_poly(a,b,c,d,e))
+    >>> _pair_weight(coeff, coeff.rep).expand() == f.expand()
+    True
+    """
+    if _nonnegative(coeff, weight.values()):
+        return weight.as_expr()
+
+    from ..ternary.dense_symmetric import structsos_ternary_dense_partial_symmetric
+
+    solve = partial(structsos_ternary_dense_partial_symmetric, need_reorder=False)
+    if coeff.nvars == 3:
+        return solve(coeff.from_rep(weight))
+
+    gens, tail = coeff.gens[:3], coeff.gens[3:]
+    domain = coeff.domain.poly_ring(*tail)
+    ring = domain.ring
+
+    def prove_implicit(value: "PolyElement") -> bool:
+        return _nonnegative(coeff, value.values())
+
+    def prove(value: "PolyElement") -> Optional["Expr"]:
+        return value.as_expr() if prove_implicit(value) else None
+
+    order = PartialOrder(domain, prover=prove, prover_implicit=prove_implicit,
+                         wrapper=PartialOrderElement)
+    blocks: Dict[int, Dict[_Exponents, "PolyElement"]] = {}
+    for powers, value in weight.items():
+        prefix = powers[:3]
+        terms = blocks.setdefault(sum(prefix), {})
+        if prefix not in terms:
+            terms[prefix] = ring.zero
+        terms[prefix][powers[3:]] = value
+
+    proof = []
+    for terms in blocks.values():
+        solution = solve(order.from_dict(terms, gens))
+        if solution is not None:
+            proof.append(solution)
+            continue
+
+        # Individual parameter monomials may need different square shifts.
+        # Solve their ternary coefficients over the original scalar domain.
+        slices: Dict[_Exponents, Dict[_Exponents, Any]] = {}
+        for prefix, parameter in terms.items():
+            for powers, value in parameter.items():
+                slices.setdefault(powers, {})[prefix] = value
+        for powers, scalar_terms in slices.items():
+            solution = solve(coeff.from_dict(scalar_terms, gens))
+            if solution is None:
+                return None
+            proof.append(Mul(*(x**k for x, k in zip(tail, powers)))*solution)
+    return Add(*proof)
+
+
+def _mean_contraction(coeff: "Coeff") -> Optional["Expr"]:
+    """Certify the difference from the diagonal by contracting all variables.
+
+    On `x(t) = mean + t*(x-mean)`, the derivative of F is the sum of
+    `t*(x_i-x_j)**2*q_ij(x(t))/n` over unordered pairs, where `q_ij`
+    is the derivative difference divided by `x_i-x_j`. Integrating only
+    the marked pair gives the weight of every pair by permutation.
+
+    Examples
+    --------
+    :: gens = [a,b,c,d,e], sym = "sym", ineqs = [a,b,c,d,e]
+
+    => s(((a+b)/2)6)-s(1)(s(a)/s(1))6
+
+    => (a3+b3+c3+d3+e3)2-4/5(a6+b6+c6+d6+e6)-21((a+b+c+d+e)/5)6
+
+    => s(a7+28a6b+224a5b2)-253s(1)(s(a)/s(1))7
+    """
+    n, degree = coeff.nvars, coeff.total_degree()
+    if degree < 2:
+        return None
+    diagonal = sum(coeff.rep.values(), coeff.domain.zero)
+    if not _nonnegative(coeff, [diagonal]):
+        return None
+    ring = coeff.ring
+    xs = ring.gens
+    a, b = xs[:2]
+    q, rem = (coeff.rep.diff(a)-coeff.rep.diff(b)).div(a-b)
+    if rem:
+        return None
+
+    # Integrate the translation Taylor series. At order r the denominator
+    # before the common n*degree is (degree-1)*...*(degree-r).
+    derivatives = []
+    for r in range(degree-1):
+        if not q:
+            break
+        derivatives.append(q)
+        if r < degree-2:
+            q = sum((q.diff(x) for x in xs), ring.zero).quo_ground(degree-1-r)
+
+    s = Add(*coeff.gens)
+    center = coeff.to_sympy(diagonal)*s**degree/n**degree
+    terms = []
+    for r, derivative in enumerate(derivatives):
+        term = _pair_weight(coeff, derivative)
+        if term is None:
+            break
+        terms.append(s**r*term/n**r)
+
+    x, y = coeff.gens[:2]
+
+    if len(terms) != len(derivatives):
+        # Test after combining all translation orders, allowing cancellation.
+        mean_poly = sum(xs, ring.zero).quo_ground(n)
+        integrated = ring.zero
+        for derivative in reversed(derivatives):
+            integrated = derivative+mean_poly*integrated
+        weight = _pair_weight(coeff, integrated)
+        if weight is None:
+            return None
+        terms = [weight]
+    return center + Add(*(SymmetricSum((x-y)**2*term.together(), coeff.gens, evaluate=False)
+            for term in terms))/(2*factorial(n-2)*n*degree)
+
+
 def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
-    """Telescope along `(1,...,1), (2,1,...), ..., (n)` by merging at the mean.
+    """Telescope the averages over all subsets of each size merged at the mean.
 
     If `u` occurs `k` times, replacing `u,v` by their weighted mean preserves
     the sum. Symmetry cancels the first variation at `u=v`. A coefficientwise
     positive quotient by `(u-v)**2` gives a weighted square at this step.
+    In the certificate, each step averages over a subset of size `k+1` and a
+    distinguished singleton within it. Deleting that singleton gives a uniform
+    subset of size `k`, so the successive symmetric averages telescope.
+
+    Examples
+    --------
+    :: gens = [a,b,c,d,e,f], sym = "sym", ineqs = [a,b,c,d,e,f]
+
+    => s(a8+10a7b+237a6b2)-248s(1)(s(a)/s(1))8
     """
     face = coeff.rep
     terms = []
@@ -787,8 +927,9 @@ def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
     proof = []
     for k, weight in terms:
         mean_expr = Add(*xs[:k])/k
-        proof.append((mean_expr-xs[k])**2 * weight.as_expr().xreplace({xs[k-1]: mean_expr}))
-    return Add(*proof) + face.as_expr().xreplace({xs[-1]: Add(*xs)/len(xs)})
+        seed = (mean_expr-xs[k])**2 * weight.as_expr().xreplace({xs[k-1]: mean_expr})
+        proof.append(SymmetricSum(seed, xs, evaluate=False))
+    return Add(*proof)/factorial(len(xs)) + face.as_expr().xreplace({xs[-1]: Add(*xs)/len(xs)})
 
 
 def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
@@ -806,6 +947,9 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     The singleton-axis quotient can also be lifted using hook differences.
     Subtract the permutation average in monomial-orbit coordinates. A zero
     residual certifies the identity on the entire space.
+
+    Mean contraction gives a symmetric sum of weighted pair squares. If its
+    weight cannot be certified, try merging subsets at their means.
 
     A final sweep can use the multiplier `p_1 = sum(x_i)`, which is positive
     away from the origin in the nonnegative orthant.
@@ -845,6 +989,8 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     solution = _sweep(orbits, allow_multipliers=hook is None)
     if solution is None and hook is not None:
         return _render_hook(orbits, hook)
+    if solution is None:
+        solution = _mean_contraction(coeff)
     if solution is None:
         solution = _merge_means(coeff)
     if solution is None:
