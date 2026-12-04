@@ -5,6 +5,7 @@ from math import factorial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 from sympy import Add, Mul, prod
+from sympy import true as SYMPY_TRUE
 from sympy.utilities.iterables import multiset_permutations, partitions
 
 from ....utils.expressions import SymmetricSum
@@ -32,10 +33,7 @@ def _vandermonde(xs: Sequence["PolyElement"]) -> "PolyElement":
 
 
 def _nonnegative(coeff: "Coeff", values: Iterable[Any]) -> bool:
-    try:
-        return all(coeff.prove_implicit(v) for v in values)
-    except TypeError:
-        return False
+    return all(coeff.prove_implicit(v) for v in values)
 
 
 def _columns(entries: Sequence[_T], shape: Sequence[int]) -> List[Tuple[_T, ...]]:
@@ -785,7 +783,10 @@ def _pair_weight(coeff: "Coeff", weight: "PolyElement") -> Optional["Expr"]:
     ring = domain.ring
 
     def prove_implicit(value: "PolyElement") -> bool:
-        return _nonnegative(coeff, value.values())
+        # Tail variables are nonnegative. Require a definite proof of each
+        # scalar coefficient before using the parameter polynomial as a weight.
+        signs = map(coeff.prove_implicit, value.values())
+        return all(sign is True or sign is SYMPY_TRUE for sign in signs)
 
     def prove(value: "PolyElement") -> Optional["Expr"]:
         return value.as_expr() if prove_implicit(value) else None

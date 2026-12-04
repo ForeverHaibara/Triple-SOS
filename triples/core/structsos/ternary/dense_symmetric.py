@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
 
-from sympy import QQ, ZZ, Add, Expr, FiniteField, Poly, prod, sqrt
+from sympy import QQ, ZZ, Add, FiniteField, Poly, prod, sqrt
 from sympy.combinatorics.named_groups import CyclicGroup
 from sympy.external.gmpy import sqrt as isqrt
 from sympy.ntheory import factorint, nextprime, sqrt_mod
@@ -17,6 +17,8 @@ from ....utils.monomials import (
 from ....utils.polytools import FLINT_VERSION, dmp_gf_factor, poly_sqrt
 
 if TYPE_CHECKING:
+    from sympy import Expr
+
     from ....utils.expressions import Coeff
 
 
@@ -780,15 +782,6 @@ def _sqf_complex_factorizable_fp(poly: Poly, p: Optional[int]=None):
 #
 #####################################################################
 
-def _partial_symmetric_coefficient(coeff: 'Coeff', value: Any) -> Optional[Expr]:
-    """Use the coefficient order's proof, including any parameter weights."""
-    try:
-        proof = coeff.prove(value)
-    except TypeError:
-        return None
-    return proof if proof is None or isinstance(proof, Expr) else coeff.to_sympy(proof)
-
-
 @structsos_reorder_symmetry(groups=(2, 1))
 def structsos_ternary_dense_partial_symmetric(coeff: 'Coeff', real=1):
     """
@@ -811,7 +804,7 @@ def structsos_ternary_dense_partial_symmetric(coeff: 'Coeff', real=1):
     """
     terms = []
     for powers, value in coeff.rep.items():
-        proof = _partial_symmetric_coefficient(coeff, value)
+        proof = coeff.prove(value)
         if proof is None:
             break
         terms.append(proof*prod(x**k for x, k in zip(coeff.gens, powers)))
@@ -850,7 +843,7 @@ def structsos_ternary_dense_partial_symmetric(coeff: 'Coeff', real=1):
             return subtractor + sol
 
 
-def _ternary_dense_partial_symmetric_pair_squares(coeff: 'Coeff') -> Optional[Expr]:
+def _ternary_dense_partial_symmetric_pair_squares(coeff: 'Coeff') -> Optional['Expr']:
     """At each power of c, lift the binary form in a, b into pair squares.
 
     Use the basis `(a-b)**2, a*b`, with an extra factor `a+b` in odd
@@ -885,7 +878,7 @@ def _ternary_dense_partial_symmetric_pair_squares(coeff: 'Coeff') -> Optional[Ex
                     return None
 
         factor = c**power*(a+b)**odd
-        proofs = [_partial_symmetric_coefficient(coeff, x) for x in values]
+        proofs = [coeff.prove(x) for x in values]
         if any(x is None for x in proofs):
             if half != 2:
                 return None
@@ -897,7 +890,7 @@ def _ternary_dense_partial_symmetric_pair_squares(coeff: 'Coeff') -> Optional[Ex
             shift, rem = domain.div(mixed, 2*leading)
             if rem:
                 return None
-            remainder = _partial_symmetric_coefficient(coeff, constant-mixed*shift/2)
+            remainder = coeff.prove(constant-mixed*shift/2)
             if remainder is None:
                 return None
             terms.append(factor*(leading_proof*(difference+coeff.to_sympy(shift)*pair_product)**2

@@ -24,15 +24,8 @@ if TYPE_CHECKING:
 
 
 def _nonnegative_coeffs(coeff, values):
-    """Check whether every value is provably nonnegative in the order of `coeff`.
-
-    The values are elements of its coefficient domain. An undecidable sign
-    fails the check.
-    """
-    try:
-        return all(coeff.prove_implicit(v) for v in values)
-    except TypeError:
-        return False
+    """Check whether every domain value is provably nonnegative."""
+    return all(coeff.prove_implicit(v) for v in values)
 
 
 def _min_negative_coeff_blend(left: "PolyElement", right: "PolyElement"):
