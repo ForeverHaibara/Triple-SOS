@@ -101,6 +101,27 @@ def _orbit_terms(orbits: "Coeff") -> Iterator[Tuple[_Exponents, Any]]:
         yield powers, value
 
 
+def _negative_binary_value(orbits: "Coeff") -> bool:
+    """Check the exact margin at vectors with j ones and n-j zeros."""
+    if not orbits.is_rational:
+        return False
+    zero = orbits.domain.zero
+    totals: Dict[int, Any] = {}
+    for key, v in _orbit_terms(orbits):
+        totals[len(key)] = totals.get(len(key), zero) + v
+    n = orbits.nvars
+    support = max(totals, default=0)
+    for j in range(n+1):
+        probability = orbits.domain.one
+        value = totals.get(0, zero)
+        for s in range(1, min(j, support)+1):
+            probability = probability*(j-s+1)/(n-s+1)
+            value += probability*totals.get(s, zero)
+        if value < 0:
+            return True
+    return False
+
+
 def _orbit_trace(orbits: "Coeff", shape: Tuple[int, ...]) -> "PolyElement":
     """Restrict a permutation average by drawing its marked slots without replacement.
 
@@ -232,30 +253,74 @@ def _lift_weights(
                 yield terms
 
 
-def _face_lifts(
+def _row_group_lift(
     coeff: "Coeff", w: "PolyElement", columns: Sequence[Tuple["PolyElement", ...]],
 ) -> Iterator[_LiftTerms]:
-    yield from _lift_weights(coeff, w, columns)
-    ring = coeff.ring
-    # On a live column of height h the entries are the first h row values.
-    # Draw h-previous slots at each new height. Exactly one set of draws
-    # covers every row value once; all other choices kill the Vandermonde.
+    """Lift a quotient divisible by squared differences between unequal-length rows.
+
+    A live column of height h contains the first h row values. At each new
+    height, draw enough slots to represent the next group of equal-length rows.
+    These slots are already distinct within their column. Differences from
+    earlier groups kill every draw except the one selecting the new row values.
+    Column permutations identify all draws in the full symmetric sum.
+
+    Examples
+    --------
+    :: gens = [a,b,c,d,e], sym = "sym", ineqs = [a,b,c,d,e]
+
+    => s((a-b)2(c-a)2a3)
+
+    => s((a-b)2(a-c)2(b-c)2(d-a)2(d-b)2(a+b))
+    """
     reps = {len(c): c for c in columns}
-    k = len(columns[0])
-    if k >= 3 and len(reps) > 1:
-        tail, rem = w.div(_vandermonde(w.ring.gens)**2)
-        if not rem and _nonnegative(coeff, tail.values()):
-            draws, previous = [], 0
-            for h in sorted(reps):
-                draws.append(combinations(reps[h], h-previous))
-                previous = h
-            terms = []
-            for choice in product(*draws):
-                slots = tuple(x for group in choice for x in group)
-                weight = sum((prod((x**i for x, i in zip(slots, e)), ring.one).mul_ground(v)
-                              for e, v in tail.items()), ring.zero)
-                terms.append((weight, _vandermonde(slots)))
-            yield terms
+    # Any cross-group difference vanishes when all row values equal one.
+    if len(reps) < 2 or sum(w.values(), coeff.domain.zero):
+        return
+
+    rows = w.ring.gens
+    slots = []
+    pairs = []
+    within_pairs = []
+    multiplicity = factorial(len(rows))
+    for height, column in sorted(reps.items()):
+        start = len(slots)
+        group = range(start, height)
+        slots.extend(column[:len(group)])
+        pairs.extend(product(range(start), group))
+        within_pairs.extend(combinations(group, 2))
+        # Product of binomial(height, height-start) over all groups.
+        multiplicity //= factorial(len(group))
+
+    def differences(xs: Sequence["PolyElement"], indices: List[Tuple[int, int]]) -> "PolyElement":
+        return prod((xs[i]-xs[j] for i, j in indices), xs[0].ring.one)
+
+    degree = sum(next(iter(w), ()))
+    if degree < 2*len(pairs):
+        return
+    tail, rem = w.div(differences(rows, pairs)**2)
+    if rem:
+        return
+    if not _nonnegative(coeff, tail.values()):
+        # A full Vandermonde square can leave a positive weight after the
+        # remaining within-group differences are moved into the square root.
+        if not within_pairs or degree < len(rows)*(len(rows)-1):
+            return
+        tail, rem = tail.div(differences(rows, within_pairs)**2)
+        if rem or not _nonnegative(coeff, tail.values()):
+            return
+        pairs.extend(within_pairs)
+
+    ring = coeff.ring
+    weight = sum((prod((x**i for x, i in zip(slots, e)), ring.one).mul_ground(v)
+                  for e, v in tail.items()), ring.zero)
+    yield [(weight.mul_ground(multiplicity), differences(slots, pairs))]
+
+
+def _equal_height_lift(
+    coeff: "Coeff", w: "PolyElement", columns: Sequence[Tuple["PolyElement", ...]],
+) -> Iterator[_LiftTerms]:
+    """Distribute extra Vandermonde powers among columns of the same height."""
+    ring = coeff.ring
     # Split off extra even difference powers shared by equal-height columns.
     for h in sorted({len(c) for c in columns if len(c) > 1}):
         difference = _vandermonde(w.ring.gens[:h])**2
@@ -291,27 +356,6 @@ def _face_lifts(
                                        for a, b in combinations(sums, 2))
                         yield [(weight.quo_ground(den), root*base*x)
                                for weight, root in terms for x, den in squares]
-
-
-def _negative_binary_value(orbits: "Coeff") -> bool:
-    """Check the exact margin at vectors with j ones and n-j zeros."""
-    if not orbits.is_rational:
-        return False
-    zero = orbits.domain.zero
-    totals: Dict[int, Any] = {}
-    for key, v in _orbit_terms(orbits):
-        totals[len(key)] = totals.get(len(key), zero) + v
-    n = orbits.nvars
-    support = max(totals, default=0)
-    for j in range(n+1):
-        probability = orbits.domain.one
-        value = totals.get(0, zero)
-        for s in range(1, min(j, support)+1):
-            probability = probability*(j-s+1)/(n-s+1)
-            value += probability*totals.get(s, zero)
-        if value < 0:
-            return True
-    return False
 
 
 def _linear_vandermonde_layer(
@@ -413,10 +457,12 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
             weight = Add(*(a.as_expr()*b.as_expr().factor()**2 for a, b in terms))
             return orbits.symmetric_sum(vand**2*weight)/mass
 
-        for terms in _face_lifts(orbits, w, columns):
-            seed = kernel**2 * sum((a*b**2 for a, b in terms), ring.zero)
-            block = _orbit_coeffs(orbits.from_rep(seed.mul_ground(factorial(n)).quo_ground(mass)))
-            yield block, partial(render_columns, terms)
+        _face_lifts = (_lift_weights, _row_group_lift, _equal_height_lift)
+        for lift in _face_lifts:
+            for terms in lift(orbits, w, columns):
+                seed = kernel**2 * sum((a*b**2 for a, b in terms), ring.zero)
+                block = _orbit_coeffs(orbits.from_rep(seed.mul_ground(factorial(n)).quo_ground(mass)))
+                yield block, partial(render_columns, terms)
 
         if k == 1 and degree > 1 and orbits.domain.is_Field and _nonnegative(orbits, w.values()):
             value = w.LC
