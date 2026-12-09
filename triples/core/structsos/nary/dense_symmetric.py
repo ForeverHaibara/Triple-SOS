@@ -8,6 +8,7 @@ from sympy import Add, Mul, prod
 from sympy import true as SYMPY_TRUE
 from sympy.utilities.iterables import multiset_permutations, partitions
 
+from ..utils import structsos_reorder_symmetry
 from ....utils.expressions import SymmetricSum
 from ....utils.expressions.coeff import PartialOrder, PartialOrderElement
 from ....utils.monomials import generate_partitions
@@ -151,7 +152,6 @@ def _mean_power_orbits(orbits: "Coeff", value: Any) -> "Coeff":
         placements = n_factorial // (factorial(n-len(key))*prod(map(factorial, parts.values())))
         result[key+(0,)*(n-len(key))] = value*(orders*placements)/denominator
     return orbits.from_rep(result)
-
 
 
 def _balanced(xs: Sequence["PolyElement"], degree: int) -> "PolyElement":
@@ -756,72 +756,6 @@ def _render_hook(coeff: "Coeff", certificate: _HookCertificate) -> "Expr":
     return proof
 
 
-def _pair_weight(coeff: "Coeff", weight: "PolyElement") -> Optional["Expr"]:
-    """Send a pair-symmetric weight to the ternary partial-symmetry solver.
-
-    Keep the first three variables as generators. Group by their homogeneous
-    degree, with the remaining variables in a polynomial coefficient domain.
-
-    >>> from sympy.abc import a, b, c, d, e
-    >>> from triples.utils.expressions import Coeff
-    >>> f = (d+e)*(a+b)*(2*c-a-b)**2
-    >>> coeff = Coeff(f.as_poly(a,b,c,d,e))
-    >>> _pair_weight(coeff, coeff.rep).expand() == f.expand()
-    True
-    """
-    if _nonnegative(coeff, weight.values()):
-        return weight.as_expr()
-
-    from ..ternary.dense_symmetric import structsos_ternary_dense_partial_symmetric
-
-    solve = partial(structsos_ternary_dense_partial_symmetric, need_reorder=False)
-    if coeff.nvars == 3:
-        return solve(coeff.from_rep(weight))
-
-    gens, tail = coeff.gens[:3], coeff.gens[3:]
-    domain = coeff.domain.poly_ring(*tail)
-    ring = domain.ring
-
-    def prove_implicit(value: "PolyElement") -> bool:
-        # Tail variables are nonnegative. Require a definite proof of each
-        # scalar coefficient before using the parameter polynomial as a weight.
-        signs = map(coeff.prove_implicit, value.values())
-        return all(sign is True or sign is SYMPY_TRUE for sign in signs)
-
-    def prove(value: "PolyElement") -> Optional["Expr"]:
-        return value.as_expr() if prove_implicit(value) else None
-
-    order = PartialOrder(domain, prover=prove, prover_implicit=prove_implicit,
-                         wrapper=PartialOrderElement)
-    blocks: Dict[int, Dict[_Exponents, "PolyElement"]] = {}
-    for powers, value in weight.items():
-        prefix = powers[:3]
-        terms = blocks.setdefault(sum(prefix), {})
-        if prefix not in terms:
-            terms[prefix] = ring.zero
-        terms[prefix][powers[3:]] = value
-
-    proof = []
-    for terms in blocks.values():
-        solution = solve(order.from_dict(terms, gens))
-        if solution is not None:
-            proof.append(solution)
-            continue
-
-        # Individual parameter monomials may need different square shifts.
-        # Solve their ternary coefficients over the original scalar domain.
-        slices: Dict[_Exponents, Dict[_Exponents, Any]] = {}
-        for prefix, parameter in terms.items():
-            for powers, value in parameter.items():
-                slices.setdefault(powers, {})[prefix] = value
-        for powers, scalar_terms in slices.items():
-            solution = solve(coeff.from_dict(scalar_terms, gens))
-            if solution is None:
-                return None
-            proof.append(Mul(*(x**k for x, k in zip(tail, powers)))*solution)
-    return Add(*proof)
-
-
 def _mean_contraction(coeff: "Coeff") -> Optional["Expr"]:
     """Certify the difference from the diagonal by contracting all variables.
 
@@ -867,7 +801,8 @@ def _mean_contraction(coeff: "Coeff") -> Optional["Expr"]:
     center = coeff.to_sympy(diagonal)*s**degree/n**degree
     terms = []
     for r, derivative in enumerate(derivatives):
-        term = _pair_weight(coeff, derivative)
+        term = structsos_nary_dense_partial_symmetric(
+            coeff.from_rep(derivative), need_reorder=False)
         if term is None:
             break
         terms.append(s**r*term/n**r)
@@ -880,7 +815,7 @@ def _mean_contraction(coeff: "Coeff") -> Optional["Expr"]:
         integrated = ring.zero
         for derivative in reversed(derivatives):
             integrated = derivative+mean_poly*integrated
-        weight = _pair_weight(coeff, integrated)
+        weight = structsos_nary_dense_partial_symmetric(coeff.from_rep(integrated), need_reorder=False)
         if weight is None:
             return None
         terms = [weight]
@@ -1001,3 +936,77 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
         if solution is not None:
             return factorial(coeff.nvars-1)*solution/coeff.symmetric_sum(coeff.gens[0])
     return solution
+
+#####################################################################
+#
+#                              Acyclic
+#
+#####################################################################
+
+@structsos_reorder_symmetry(groups=(2, -1))
+def structsos_nary_dense_partial_symmetric(coeff: "Coeff", real: int = 1) -> Optional["Expr"]:
+    """Solve forms symmetric within a pair and within its complement.
+
+    Keep the first three variables as generators. Group by their homogeneous
+    degree, with the remaining variables in a polynomial coefficient domain,
+    and pass each group to the ternary partial-symmetry solver.
+
+    Examples
+    --------
+    :: gens = [a,c,d,b,e], sym = "sym", ineqs = [a,b,c,d,e]
+
+    => (a+b)((a-b)2-ab)2+(c+d+e)(a-b)4
+    """
+    if coeff.nvars < 3:
+        return None
+    if _nonnegative(coeff, coeff.rep.values()):
+        return coeff.rep.as_expr()
+
+    from ..ternary.dense_symmetric import structsos_ternary_dense_partial_symmetric
+
+    solve = partial(structsos_ternary_dense_partial_symmetric, real=real, need_reorder=False)
+    if coeff.nvars == 3:
+        return solve(coeff)
+
+    gens, tail = coeff.gens[:3], coeff.gens[3:]
+    domain = coeff.domain.poly_ring(*tail)
+    ring = domain.ring
+
+    def prove_implicit(value: "PolyElement") -> bool:
+        # Tail variables are nonnegative. Require a definite proof of each
+        # scalar coefficient before using the parameter polynomial as a weight.
+        signs = map(coeff.prove_implicit, value.values())
+        return all(sign is True or sign is SYMPY_TRUE for sign in signs)
+
+    def prove(value: "PolyElement") -> Optional["Expr"]:
+        return value.as_expr() if prove_implicit(value) else None
+
+    order = PartialOrder(domain, prover=prove, prover_implicit=prove_implicit,
+                         wrapper=PartialOrderElement)
+    blocks: Dict[int, Dict[_Exponents, "PolyElement"]] = {}
+    for powers, value in coeff.rep.items():
+        prefix = powers[:3]
+        terms = blocks.setdefault(sum(prefix), {})
+        if prefix not in terms:
+            terms[prefix] = ring.zero
+        terms[prefix][powers[3:]] = value
+
+    proof = []
+    for terms in blocks.values():
+        solution = solve(order.from_dict(terms, gens))
+        if solution is not None:
+            proof.append(solution)
+            continue
+
+        # Individual parameter monomials may need different square shifts.
+        # Solve their ternary coefficients over the original scalar domain.
+        slices: Dict[_Exponents, Dict[_Exponents, Any]] = {}
+        for prefix, parameter in terms.items():
+            for powers, value in parameter.items():
+                slices.setdefault(powers, {})[prefix] = value
+        for powers, scalar_terms in slices.items():
+            solution = solve(coeff.from_dict(scalar_terms, gens))
+            if solution is None:
+                return None
+            proof.append(Mul(*(x**k for x, k in zip(tail, powers)))*solution)
+    return Add(*proof)
