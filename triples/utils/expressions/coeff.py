@@ -428,6 +428,9 @@ class Coeff():
             return self
         return self.from_rep(self.rep.set_ring(ring))
 
+    def __bool__(self):
+        return bool(self.rep)
+
     def __add__(self, other) -> 'Coeff':
         if isinstance(other, Poly):
             return Coeff(self.as_poly() - other)
@@ -730,7 +733,7 @@ class PartialOrderElement:
         return NotImplemented
 
     def __bool__(self):
-        return self.arg != 0
+        return bool(self.arg)
 
     def __hash__(self):
         return hash(self.arg)

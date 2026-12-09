@@ -1,6 +1,6 @@
 """Vandermonde reduction on equal-variable subspaces of symmetric forms."""
 from functools import lru_cache, partial
-from itertools import combinations, product
+from itertools import accumulate, combinations, product
 from math import factorial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
@@ -24,8 +24,7 @@ _Exponents = Tuple[int, ...]
 _T = TypeVar("_T")
 _LiftTerms = List[Tuple["PolyElement", "PolyElement"]]
 _EdgeWeights = Dict[Tuple[int, int, _Exponents], Any]
-_SchurFamilies = List[Tuple[int, int, Any]]
-_HookCertificate = Tuple[_EdgeWeights, _SchurFamilies]
+_SchurTerms = List[Tuple[int, int, Any]]
 _FaceLift = Tuple["Coeff", Callable[[], "Expr"]]
 
 
@@ -440,11 +439,14 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
                     yield _orbit_coeffs(orbits.from_rep(seed)), lambda: term
 
         if shape == (n-1, 1) and degree > 2:
-            lifted = _hook_from_axis(orbits, w)
-            if lifted is not None:
-                block, certificate = lifted
-                if allow_multipliers or not _hook_needs_variance(certificate[1]):
-                    yield block, partial(_render_hook, orbits, certificate)
+            coordinates = _hook_axis_coordinates(orbits, w)
+            if coordinates is not None:
+                split = _hook_split(orbits, coordinates)
+                if split is not None:
+                    edges, schur_terms = split
+                    if allow_multipliers or not _hook_needs_lifting(schur_terms):
+                        block = _hook_orbits_from_coordinates(orbits, coordinates)
+                        yield block, partial(_render_hook, orbits, edges, schur_terms)
 
     def visit(start: int, residual: "Coeff") -> Optional[List["Expr"]]:
         if residual.is_zero:
@@ -488,7 +490,34 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
     return Add(*proof) if proof is not None else None
 
 
-def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[_HookCertificate]:
+def _split_nonnegative_sequence(values: Sequence[Any]) -> Optional[Tuple[List[Any], List[Any]]]:
+    """Split each entry `values[i]` into `sum(steps[:i+1]) + gaps[i]`.
+
+    The entries must be totally ordered. Suffix minima maximize each prefix
+    sum of `steps` and minimize every gap. The last gap is zero.
+    Return `None` if any entry is negative.
+
+    >>> _split_nonnegative_sequence([5, 3, 2, 4])
+    ([2, 0, 0, 2], [3, 1, 0, 0])
+    >>> _split_nonnegative_sequence([2, -1]) is None
+    True
+    """
+    if not values:
+        return [], []
+
+    zero = values[0]*0
+    if not all(value >= zero for value in values):
+        return None
+
+    minima = list(values)
+    for i in range(len(minima)-2, -1, -1):
+        minima[i] = min(minima[i], minima[i+1])
+    steps = [minima[0]] + [r-l for l, r in zip(minima, minima[1:])]
+    gaps = [v-m for v, m in zip(values, minima)]
+    return steps, gaps
+
+
+def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[Tuple[_EdgeWeights, _SchurTerms]]:
     """Express a hook combination using nonnegative first and second differences.
 
     In degree `d` with `n` variables, let `H_s` be the permutation average
@@ -503,49 +532,40 @@ def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[_HookCer
     >>> from sympy.abc import a, b, c, d
     >>> from triples.utils.expressions import Coeff
     >>> coeff = Coeff((a**4).as_poly(a, b, c, d, domain='QQ'))
-    >>> edges, families = _hook_split(coeff, [QQ(3), QQ(1), QQ(2)])
+    >>> edges, schur_terms = _hook_split(coeff, [QQ(3), QQ(1), QQ(2)])
     >>> edges == {(4, 0, ()): 1, (2, 0, (1, 1)): 1}
     True
-    >>> families == [(2, 0, QQ(1, 6))]
+    >>> schur_terms == [(2, 0, QQ(1, 6))]
     True
     """
-    if not _nonnegative(coeff, coordinates):
+    split = _split_nonnegative_sequence([coeff.wrap(value) for value in coordinates])
+    if split is None:
         return None
+    steps, gaps = split
     n, d = coeff.nvars, coeff.total_degree()
-    zero = coeff.domain.zero
-    minima = list(coordinates)
-    for i in range(len(minima)-2, -1, -1):
-        left, right = minima[i:i+2]
-        if coeff.is_rational:
-            minima[i] = min(left, right)
-        elif _nonnegative(coeff, [left-right]):
-            minima[i] = right
-        elif not _nonnegative(coeff, [right-left]):
-            minima[i] = zero  # A common lower bound when the order is unknown.
-
     edges: _EdgeWeights = {}
-    families: _SchurFamilies = []
-    previous = zero
-    for j, (value, minimum) in enumerate(zip(coordinates, minima)):
-        if minimum != previous:
-            edges[d-j, 0, (1,)*j] = minimum-previous
-        curvature = value-minimum
+    schur_terms: _SchurTerms = []
+    for j, (step, curvature) in enumerate(zip(steps, gaps)):
+        if isinstance(step, PartialOrderElement):
+            step = step.arg
+        if isinstance(curvature, PartialOrderElement):
+            curvature = curvature.arg
+        if step:
+            edges[d-j, 0, (1,)*j] = step
         if curvature:
             scale = curvature*(2*factorial(j)*factorial(n-3-j))/factorial(n)
-            families.append((d-j-2, j, scale))
-        previous = minimum
-    return edges, families
+            schur_terms.append((d-j-2, j, scale))
+    return edges, schur_terms
 
 
-def _hook_from_axis(
-    orbits: "Coeff", quotient: "PolyElement",
-) -> Optional[Tuple["Coeff", _HookCertificate]]:
-    """Read hook coefficients from the singleton-axis quotient in `(z,u)`.
+def _hook_axis_coordinates(orbits: "Coeff", quotient: "PolyElement") -> Optional[List[Any]]:
+    """Read coordinates in `C_1, ..., C_(L-2), D_(L-1)` from the axis quotient.
 
     The axis has one singleton value `u` and repeated value `z`. After
     removing `(u-z)**2`, each second difference of hook averages gives a
     distinct monomial. The last first difference gives the remaining
-    monomials with one common coefficient.
+    monomials with one common coefficient. Check this pattern before testing
+    the signs of the coordinates.
     """
     n, d = orbits.nvars, orbits.total_degree()
     length = min(n, d)
@@ -553,13 +573,15 @@ def _hook_from_axis(
     values = [quotient.get((j, d-2-j), zero) for j in range(d-1)]
     if any(v != values[length-2] for v in values[length-1:]):
         return None
-    coordinates = [n*v for v in values[:length-1]]
-    certificate = _hook_split(orbits, coordinates)
-    if certificate is None:
-        return None
+    return [n*v for v in values[:length-1]]
 
+
+def _hook_orbits_from_coordinates(orbits: "Coeff", coordinates: Sequence[Any]) -> "Coeff":
+    """Undo the two prefix sums to recover the coefficients of the hook averages."""
+    n, d = orbits.nvars, orbits.total_degree()
+    length = min(n, d)
     block = orbits.ring.zero
-    previous = prefix = zero
+    previous = prefix = orbits.domain.zero
     for j, value in enumerate(coordinates):
         next_prefix = value-previous
         if next_prefix != prefix:
@@ -567,18 +589,18 @@ def _hook_from_axis(
         previous, prefix = value, next_prefix
     if prefix:
         block[(d-length+1,)+(1,)*(length-1)+(0,)*(n-length)] = -prefix
-    return orbits.from_rep(block), certificate
+    return orbits.from_rep(block)
 
 
-def _schur_needs_variance(m: int, j: int) -> bool:
+def _schur_needs_lifting(m: int, j: int) -> bool:
     return m != 2 and (m != 1 or j == 0)
 
 
-def _hook_needs_variance(families: _SchurFamilies) -> bool:
-    return any(_schur_needs_variance(m, j) for m, j, _ in families)
+def _hook_needs_lifting(schur_terms: _SchurTerms) -> bool:
+    return any(_schur_needs_lifting(m, j) for m, j, _ in schur_terms)
 
 
-def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
+def _schur_sum(coeff: "Coeff", schur_terms: _SchurTerms) -> "Expr":
     """Certify a positive combination of complement-weighted Schur sums using one variance.
 
     Each triple `(m, j, scale)` scales a sum over triples of slots `T`. Each
@@ -624,9 +646,9 @@ def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
         if weight:
             table[root] = table.get(root, coeff.ring.zero) + weight.quo_ground(stabilizer)
 
-    for m, j, scale in families:
+    for m, j, scale in schur_terms:
         outside = elementary(3, j)
-        if not _schur_needs_variance(m, j):
+        if not _schur_needs_lifting(m, j):
             if m == 1:
                 # Sum the four-variable identity over the fourth slot.
                 add(native, a-b, scale*a*b*elementary(2, j-1)*(n-j-1)*(n-j-2),
@@ -662,7 +684,7 @@ def _schur_sum(coeff: "Coeff", families: _SchurFamilies) -> "Expr":
     return result
 
 
-def _hook_differences(orbits: "Coeff") -> Optional[_HookCertificate]:
+def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_EdgeWeights, _SchurTerms]]:
     """Reduce signed monomial averages to first and second differences of hooks.
 
     In degree `d` let `H_s` be the orbit average with exponents
@@ -701,16 +723,11 @@ def _hook_differences(orbits: "Coeff") -> Optional[_HookCertificate]:
 
     # The first prefix sum gives D_s coordinates. A second prefix sum
     # gives the coordinates in C_1,...,C_(L-2),D_(L-1) used on the axis.
-    coordinates = []
-    prefix = coordinate = zero
-    for value in hooks[1:length]:
-        prefix += value
-        coordinate += prefix
-        coordinates.append(coordinate)
-    certificate = _hook_split(orbits, coordinates)
-    if certificate is None:
+    coordinates = list(accumulate(accumulate(hooks[1:length])))
+    split = _hook_split(orbits, coordinates)
+    if split is None:
         return None
-    edges, _ = certificate
+    edges, schur_terms = split
 
     # Store each transfer by its two exponents and the untouched slots.
     def edge(i: int, j: int, tail: _Exponents, weight: Any) -> None:
@@ -734,13 +751,12 @@ def _hook_differences(orbits: "Coeff") -> Optional[_HookCertificate]:
                     edge(a, 0, tail, v)
                     slots[j] -= 1
                     slots.append(1)
-    return certificate
+    return edges, schur_terms
 
 
-def _render_hook(coeff: "Coeff", certificate: _HookCertificate) -> "Expr":
+def _render_hook(coeff: "Coeff", edges: _EdgeWeights, schur_terms: _SchurTerms) -> "Expr":
     # Pair opposite orientations of a transfer (i,j) -> (i-1,j+1).
     # Its difference is half the average of (a-b)^2 times this pair weight.
-    edges, families = certificate
     n, ring = coeff.nvars, coeff.ring
     xs = ring.gens
     a, b = xs[:2]
@@ -750,9 +766,10 @@ def _render_hook(coeff: "Coeff", certificate: _HookCertificate) -> "Expr":
         quotient = sum((a**l*b**(m-l) for l in range(m+1)), ring.zero)
         untouched = prod((x**p for x, p in zip(xs[2:], tail)), ring.one)
         pair_weight += (quotient*(a*b)**j*untouched).mul_ground(v)
-    proof = _schur_sum(coeff, families) if families else Add()
+    proof = _schur_sum(coeff, schur_terms) if schur_terms else Add()
     if pair_weight:
-        proof += coeff.symmetric_sum((coeff.gens[0]-coeff.gens[1])**2*pair_weight.as_expr())/(2*factorial(n))
+        proof += coeff.symmetric_sum(
+            (coeff.gens[0]-coeff.gens[1])**2*pair_weight.as_expr())/(2*factorial(n))
     return proof
 
 
@@ -920,12 +937,15 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     orbits = _orbit_coeffs(coeff)
     degree = coeff.total_degree()
     hook = _hook_differences(orbits) if degree > 3 else None
-    if hook is not None and not _hook_needs_variance(hook[1]):
-        return _render_hook(orbits, hook)
-    # An available variance certificate can wait for an original-degree sweep.
+    if hook is not None:
+        edges, schur_terms = hook
+        if not _hook_needs_lifting(schur_terms):
+            return _render_hook(orbits, edges, schur_terms)
+
+    # Try original-degree heuristics before lifting the degree
     solution = _sweep(orbits, allow_multipliers=hook is None)
     if solution is None and hook is not None:
-        return _render_hook(orbits, hook)
+        return _render_hook(orbits, *hook)
     if solution is None:
         solution = _mean_contraction(coeff)
     if solution is None:
