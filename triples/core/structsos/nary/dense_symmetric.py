@@ -843,7 +843,7 @@ def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
     terms = []
     for k in range(1, coeff.nvars):
         u, v = face.ring.gens[:2]
-        mean = (k*u+v).quo_ground(k+1)
+        mean = (k*u + v).quo_ground(k+1)
         merged = face.compose({u: mean, v: mean})
         weight, rem = (face-merged).div((u-v)**2)
         if rem or not _nonnegative(coeff, weight.values()):
@@ -863,8 +863,9 @@ def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
     proof = []
     for k, weight in terms:
         mean_expr = Add(*xs[:k])/k
-        seed = (mean_expr-xs[k])**2 * weight.as_expr().xreplace({xs[k-1]: mean_expr})
-        proof.append(SymmetricSum(seed, xs, evaluate=False))
+        weight = weight.as_expr().xreplace({xs[k-1]: mean_expr}).together()
+        const, part = ((mean_expr-xs[k]).together()**2 * weight).as_coeff_Mul()
+        proof.append(const * SymmetricSum(part, xs, evaluate=False))
     return Add(*proof)/factorial(len(xs)) + face.as_expr().xreplace({xs[-1]: Add(*xs)/len(xs)})
 
 
@@ -945,11 +946,10 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
 
 @structsos_reorder_symmetry(groups=(2, -1))
 def structsos_nary_dense_partial_symmetric(coeff: "Coeff", real: int = 1) -> Optional["Expr"]:
-    """Solve forms symmetric within a pair and within its complement.
+    """Solve forms symmetric with symmetry group `S2 x S(n-2)`.
 
-    Keep the first three variables as generators. Group by their homogeneous
-    degree, with the remaining variables in a polynomial coefficient domain,
-    and pass each group to the ternary partial-symmetry solver.
+    Eject the last (n-2) variables to the domain and call a
+    ternary partial-symmetry solver with symbolic coefficients.
 
     Examples
     --------
