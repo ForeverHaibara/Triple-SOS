@@ -1,10 +1,13 @@
 """Vandermonde reduction on equal-variable subspaces of symmetric forms."""
+from collections import Counter
 from functools import lru_cache, partial
 from itertools import accumulate, combinations, product
 from math import factorial
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
-
-from sympy import Add, Mul, prod
+from typing import (
+    TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List,
+    Mapping, Optional, Sequence, Tuple, TypeVar
+)
+from sympy import Add, Mul, QQ, ZZ, prod
 from sympy import true as SYMPY_TRUE
 from sympy.utilities.iterables import multiset_permutations, partitions
 
@@ -15,6 +18,7 @@ from ....utils.monomials import generate_partitions
 
 if TYPE_CHECKING:
     from sympy import Expr
+    from sympy.polys.domains import Domain
     from sympy.polys.rings import PolyElement
 
     from ....utils.expressions import Coeff
@@ -23,7 +27,9 @@ if TYPE_CHECKING:
 _Exponents = Tuple[int, ...]
 _T = TypeVar("_T")
 _LiftTerms = List[Tuple["PolyElement", "PolyElement"]]
-_EdgeWeights = Dict[Tuple[int, int, _Exponents], Any]
+# A key (i, j, tail) describes the transfer (i, j) -> (i-1, j+1).
+_HookTransfers = Dict[Tuple[int, int, _Exponents], Any]
+_EdgeWeightKey = Tuple[int, int, int, _Exponents]
 _SchurTerms = List[Tuple[int, int, Any]]
 _FaceLift = Tuple["Coeff", Callable[[], "Expr"]]
 
@@ -34,6 +40,28 @@ def _vandermonde(xs: Sequence["PolyElement"]) -> "PolyElement":
 
 def _nonnegative(coeff: "Coeff", values: Iterable[Any]) -> bool:
     return all(coeff.prove_implicit(v) for v in values)
+
+
+def _subtraction_scale(lhs: Mapping[_T, Any], rhs: Mapping[_T, Any]) -> Optional[Any]:
+    """Find the least `s >= 0` with `lhs - s*rhs` coefficientwise nonnegative.
+
+    Missing entries are zero. Return None if the bounds are inconsistent.
+    """
+    lower: Any = 0
+    upper: Optional[Any] = None
+    for key in lhs.keys() | rhs.keys():
+        current, change = lhs.get(key, 0), rhs.get(key, 0)
+        if change:
+            bound = current/change
+            if change < 0:
+                lower = max(lower, bound)
+            else:
+                upper = bound if upper is None else min(upper, bound)
+        elif current < 0:
+            return None
+        if upper is not None and lower > upper:
+            return None
+    return lower
 
 
 def _columns(entries: Sequence[_T], shape: Sequence[int]) -> List[Tuple[_T, ...]]:
@@ -489,10 +517,10 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
             if coordinates is not None:
                 split = _hook_split(orbits, coordinates)
                 if split is not None:
-                    edges, schur_terms = split
+                    transfers, schur_terms = split
                     if allow_multipliers or not _hook_needs_lifting(schur_terms):
                         block = _hook_orbits_from_coordinates(orbits, coordinates)
-                        yield block, partial(_render_hook, orbits, edges, schur_terms)
+                        yield block, partial(_render_hook, orbits, transfers, schur_terms)
 
     def visit(start: int, residual: "Coeff") -> Optional[List["Expr"]]:
         if residual.is_zero:
@@ -563,7 +591,7 @@ def _split_nonnegative_sequence(values: Sequence[Any]) -> Optional[Tuple[List[An
     return steps, gaps
 
 
-def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[Tuple[_EdgeWeights, _SchurTerms]]:
+def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[Tuple[_HookTransfers, _SchurTerms]]:
     """Express a hook combination using nonnegative first and second differences.
 
     In degree `d` with `n` variables, let `H_s` be the permutation average
@@ -578,8 +606,8 @@ def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[Tuple[_E
     >>> from sympy.abc import a, b, c, d
     >>> from triples.utils.expressions import Coeff
     >>> coeff = Coeff((a**4).as_poly(a, b, c, d, domain='QQ'))
-    >>> edges, schur_terms = _hook_split(coeff, [QQ(3), QQ(1), QQ(2)])
-    >>> edges == {(4, 0, ()): 1, (2, 0, (1, 1)): 1}
+    >>> transfers, schur_terms = _hook_split(coeff, [QQ(3), QQ(1), QQ(2)])
+    >>> transfers == {(4, 0, ()): 1, (2, 0, (1, 1)): 1}
     True
     >>> schur_terms == [(2, 0, QQ(1, 6))]
     True
@@ -589,7 +617,7 @@ def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[Tuple[_E
         return None
     steps, gaps = split
     n, d = coeff.nvars, coeff.total_degree()
-    edges: _EdgeWeights = {}
+    transfers: _HookTransfers = {}
     schur_terms: _SchurTerms = []
     for j, (step, curvature) in enumerate(zip(steps, gaps)):
         if isinstance(step, PartialOrderElement):
@@ -597,11 +625,11 @@ def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[Tuple[_E
         if isinstance(curvature, PartialOrderElement):
             curvature = curvature.arg
         if step:
-            edges[d-j, 0, (1,)*j] = step
+            transfers[d-j, 0, (1,)*j] = step
         if curvature:
             scale = curvature*(2*factorial(j)*factorial(n-3-j))/factorial(n)
             schur_terms.append((d-j-2, j, scale))
-    return edges, schur_terms
+    return transfers, schur_terms
 
 
 def _hook_axis_coordinates(orbits: "Coeff", quotient: "PolyElement") -> Optional[List[Any]]:
@@ -730,7 +758,7 @@ def _schur_sum(coeff: "Coeff", schur_terms: _SchurTerms) -> "Expr":
     return result
 
 
-def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_EdgeWeights, _SchurTerms]]:
+def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_HookTransfers, _SchurTerms]]:
     """Reduce signed monomial averages to first and second differences of hooks.
 
     In degree `d` let `H_s` be the orbit average with exponents
@@ -773,12 +801,12 @@ def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_EdgeWeights, _SchurTer
     split = _hook_split(orbits, coordinates)
     if split is None:
         return None
-    edges, schur_terms = split
+    transfers, schur_terms = split
 
     # Store each transfer by its two exponents and the untouched slots.
-    def edge(i: int, j: int, tail: _Exponents, weight: Any) -> None:
+    def transfer(i: int, j: int, tail: _Exponents, weight: Any) -> None:
         key = (i, j, tail)
-        edges[key] = edges.get(key, zero) + weight
+        transfers[key] = transfers.get(key, zero) + weight
 
     for powers, v in nonhooks:
         if v < 0:
@@ -788,26 +816,26 @@ def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_EdgeWeights, _SchurTer
                 tail = powers[j+1:] + (1,)*(j-1)
                 for b in range(exponent-1, 0, -1):
                     head += 1
-                    edge(head, b, tail, -v)
+                    transfer(head, b, tail, -v)
         else:
             slots = list(powers)
             for j, exponent in enumerate(powers):
                 for a in range(exponent, terminal if j == 0 else 1, -1):
                     tail = tuple(sorted(slots[:j] + slots[j+1:], reverse=True))
-                    edge(a, 0, tail, v)
+                    transfer(a, 0, tail, v)
                     slots[j] -= 1
                     slots.append(1)
-    return edges, schur_terms
+    return transfers, schur_terms
 
 
-def _render_hook(coeff: "Coeff", edges: _EdgeWeights, schur_terms: _SchurTerms) -> "Expr":
+def _render_hook(coeff: "Coeff", transfers: _HookTransfers, schur_terms: _SchurTerms) -> "Expr":
     # Pair opposite orientations of a transfer (i,j) -> (i-1,j+1).
     # Its difference is half the average of (a-b)^2 times this pair weight.
     n, ring = coeff.nvars, coeff.ring
     xs = ring.gens
     a, b = xs[:2]
     pair_weight = coeff.ring.zero
-    for (i, j, tail), v in edges.items():
+    for (i, j, tail), v in transfers.items():
         m = i-j-2
         quotient = sum((a**l*b**(m-l) for l in range(m+1)), ring.zero)
         untouched = prod((x**p for x, p in zip(xs[2:], tail)), ring.one)
@@ -819,7 +847,235 @@ def _render_hook(coeff: "Coeff", edges: _EdgeWeights, schur_terms: _SchurTerms) 
     return proof
 
 
-def _mean_contraction(coeff: "Coeff") -> Optional["Expr"]:
+class _EdgeWeight(Dict[_EdgeWeightKey, Any]):
+    """Store the polynomial weight of (a-b)**2 for a fixed pair of variables.
+
+    Each term is U**u * V**v * A**odd times a complement orbit average,
+    where U=(a-b)**2, V=a*b and A=a+b.
+    Keys are (u, v, odd, tail), with odd in {0, 1} and positive tail exponents
+    sorted in descending order.
+    """
+
+    __slots__ = ('domain', 'nvars')
+
+    def __init__(self, domain: "Domain", nvars: int, terms: Iterable[Tuple[_EdgeWeightKey, Any]] = ()) -> None:
+        super().__init__(terms)
+        self.domain = domain
+        self.nvars = nvars
+
+    def copy(self) -> "_EdgeWeight":
+        return _EdgeWeight(self.domain, self.nvars, self.items())
+
+    def add_term(self, key: _EdgeWeightKey, value: Any) -> None:
+        previous = self.get(key)
+        if previous is not None:
+            value += previous
+        if value:
+            self[key] = value
+        else:
+            self.pop(key, None)
+
+    def add_terms(self, terms: Iterable[Tuple[_EdgeWeightKey, Any]]) -> None:
+        for key, value in terms:
+            self.add_term(key, value)
+
+    def __iadd__(self, other: "_EdgeWeight") -> "_EdgeWeight":
+        """Add an edge weight with the same domain and arity in place."""
+        self.add_terms(other.items())
+        return self
+
+    def quo_ground(self, divisor: int) -> "_EdgeWeight":
+        denominator = self.domain.convert(divisor)
+        return _EdgeWeight(self.domain, self.nvars, ((key, value/denominator) for key, value in self.items()))
+
+    def translation_derivative(self, divisor: int) -> "_EdgeWeight":
+        """Compute D/divisor using D(U)=0, D(V)=A and D(A)=2."""
+        result = _EdgeWeight(self.domain, self.nvars)
+        denominator = self.domain.convert(divisor)
+        for (u, v, odd, tail), value in self.items():
+            scale = value/denominator
+            if odd:
+                result.add_term((u, v, 0, tail), (2+4*v)*scale)
+            if v:
+                result.add_term((u+odd, v-1, 1-odd, tail), v*scale)
+            for index, power in enumerate(tail):
+                powers = tail[:index] + (power-1,) + tail[index+1:]
+                smaller = tuple(sorted((k for k in powers if k), reverse=True))
+                result.add_term((u, v, odd, smaller), power*scale)
+        return result
+
+    def mul_mean(self) -> "_EdgeWeight":
+        """Multiply by the mean, placing the next factor in a marked or unmarked slot."""
+        n = self.nvars
+        result = _EdgeWeight(self.domain, n)
+        denominator = self.domain.convert(n)
+        for (u, v, odd, tail), value in self.items():
+            scale = value/denominator
+            result.add_term((u+odd, v, 1-odd, tail), scale)
+            if odd:
+                result.add_term((u, v+1, 0, tail), 4*scale)
+            for index, power in enumerate(tail):
+                larger = tuple(sorted(tail[:index] + (power+1,) + tail[index+1:], reverse=True))
+                result.add_term((u, v, odd, larger), scale)
+            if len(tail) < n-2:
+                result.add_term((u, v, odd, tail+(1,)), (n-2-len(tail))*scale)
+        return result
+
+
+@lru_cache(256)
+def _pair_derivative_quotient(i: int, j: int) -> Tuple[Tuple[int, int, int, int], ...]:
+    """Divide the derivative difference of a symmetric monomial pair by a-b."""
+    ring = ZZ.poly_ring('a', 'b').ring
+    a, b = ring.gens
+    pair = a**i*b**j
+    if i != j:
+        pair += a**j*b**i
+    quotient = (pair.diff(a)-pair.diff(b)).exquo(a-b)
+    U, V, A = (a-b)**2, a*b, a+b
+    m, odd = divmod(i+j-2, 2)
+    result = []
+    # Symmetric integer polynomials lie in Z[A,V] and A**2=U+4*V.
+    for k in range(m+1):
+        # At a=b=1 only the constant term in U survives.
+        value = int(sum(quotient.values(), ZZ.zero))//(1+odd)
+        if value:
+            result.append((k, m-k, odd, value))
+            quotient -= value*V**(m-k)*A**odd
+        if k < m:
+            quotient = quotient.exquo(U)
+    return tuple(result)
+
+
+def _edge_derivative_quotient(orbits: "Coeff") -> _EdgeWeight:
+    """Read Q=(F_a-F_b)/(a-b) in the pair basis with complement orbit weights."""
+    n, domain = orbits.nvars, orbits.domain
+    placements = domain.convert(n*(n-1))
+    result = _EdgeWeight(domain, n)
+    for powers, value in _orbit_terms(orbits):
+        counts = Counter(powers)
+        if len(powers) < n:
+            counts[0] = n-len(powers)
+        for i, count in counts.items():
+            for j, other in counts.items():
+                multiplicity = count*(other-(i == j))
+                if i < j or i+j < 2 or not multiplicity:
+                    continue
+                rest = counts.copy()
+                rest[i] -= 1
+                rest[j] -= 1
+                tail = tuple(k for k in sorted(rest, reverse=True) if k for _ in range(rest[k]))
+                scale = value*multiplicity/placements
+                result.add_terms(((u, v, odd, tail), scale*weight)
+                                 for u, v, odd, weight in _pair_derivative_quotient(i, j))
+    return result
+
+
+def _edge_weight_rep(coeff: "Coeff", weights: _EdgeWeight) -> "Expr":
+    """Use one monomial per complement orbit for the full symmetric sum."""
+    a, b, *other = coeff.gens
+    groups: Dict[Tuple[int, int, int], List["Expr"]] = {}
+    for (u, v, odd, tail), value in weights.items():
+        monomial = Mul(*(x**k for x, k in zip(other, tail)))
+        groups.setdefault((u, v, odd), []).append(coeff.to_sympy(value)*monomial)
+    return Add(*((a-b)**(2*u)*(a*b)**v*(a+b)**odd*Add(*terms)
+                 for (u, v, odd), terms in groups.items()))
+
+
+def _expand_edge_weight(coeff: "Coeff", weights: _EdgeWeight) -> "PolyElement":
+    """Expand a weight for the partial-symmetry solver, including each complement orbit average."""
+    ring = coeff.ring
+    a, b = ring.gens[:2]
+    n_other = coeff.nvars-2
+    permutations = factorial(n_other)
+    groups: Dict[Tuple[int, int, int], Dict[_Exponents, Any]] = {}
+    for (u, v, odd, tail), value in weights.items():
+        powers = tail + (0,)*(n_other-len(tail))
+        stabilizer = prod(map(factorial, Counter(powers).values()))
+        count = coeff.domain.convert(permutations//stabilizer)
+        scale = value/count
+        group = groups.setdefault((u, v, odd), {})
+        group.update(((0, 0)+tuple(p), scale) for p in multiset_permutations(powers))
+    return sum(((a-b)**(2*u)*(a*b)**v*(a+b)**odd*ring.from_dict(group)
+                for (u, v, odd), group in groups.items()), ring.zero)
+
+
+def _mean_weight_layers(orbits: "Coeff", degree: int) -> Tuple[_EdgeWeight, ...]:
+    """Compute the integrated Taylor coefficients of the marked edge weight.
+
+    Layer r is `D**r(Q)` divided by `degree*(degree-1)*...*(degree-r)`.
+    The factor `mean**r` is kept outside the layer.
+    """
+    current = _edge_derivative_quotient(orbits).quo_ground(degree)
+    layers = []
+    for power in range(degree-1):
+        if not current:
+            break
+        layers.append(current)
+        if power < degree-2:
+            current = current.translation_derivative(degree-1-power)
+    return tuple(layers)
+
+
+def _peel_mean_weight(
+    orbits: "Coeff", weight: _EdgeWeight, mean: "Expr", degree: int,
+) -> Optional[Tuple["Expr", _EdgeWeight]]:
+    """Find a squared column kernel with a nonnegative residual edge weight."""
+    if not orbits.domain.is_QQ or degree < 4:
+        return None
+    deficits = [key for key, value in weight.items() if value < 0]
+    if not deficits:
+        return None
+    # At (a,b,c,...)=(0,0,1,0,...), every kernel below vanishes along the
+    # contraction. Its marked Hessian on that path is nonnegative.
+    if weight.get((0, 0, 0, (degree-2,)), QQ.zero) < 0:
+        return None
+    n = orbits.nvars
+
+    @lru_cache(None)
+    def column_square(height: int) -> Tuple[Tuple[_Exponents, Any], ...]:
+        # The signed orbit of the leading monomial is the Vandermonde.
+        # After symmetrizing its square, fix one of the two alternating sums.
+        ring = QQ.poly_ring(*orbits.gens[:height]).ring
+        lead = ring.term_new(tuple(range(height-1, -1, -1)), QQ(factorial(height)))
+        column = _orbit_coeffs(orbits.from_rep(lead*_vandermonde(ring.gens)))
+        return tuple(_orbit_terms(column))
+
+    for shape in _collision_shapes(n, degree):
+        if shape[0] >= n-1:
+            # Neither the constant kernel nor one squared edge repairs a negative coordinate.
+            continue
+        columns = [c for c in _columns(orbits.gens, shape) if len(c) > 1]
+        kernel_orbits: Dict[_Exponents, Any] = {(): QQ.one}
+        kernel_degree = 0
+        for c in columns:
+            height = len(c)
+            kernel_degree += height*(height-1)
+            combined: Dict[_Exponents, Any] = {}
+            for left, v in kernel_orbits.items():
+                for right, w in column_square(height):
+                    orbit_key = tuple(sorted(left+right, reverse=True))
+                    combined[orbit_key] = combined.get(orbit_key, QQ.zero) + v*w
+            kernel_orbits = {key: value for key, value in combined.items() if value}
+        rep = orbits.ring.from_dict({key+(0,)*(n-len(key)): v for key, v in kernel_orbits.items()})
+        # Translation invariance makes the integrated weight Q/kernel_degree.
+        direction = _edge_derivative_quotient(orbits.from_rep(rep)).quo_ground(kernel_degree)
+        power = degree-kernel_degree
+        for _ in range(power):
+            direction = direction.mul_mean()
+        if any(direction.get(key, QQ.zero) >= 0 for key in deficits):
+            continue
+        scale = _subtraction_scale(weight, direction)
+        if not scale:
+            continue
+        residual = weight.copy()
+        residual.add_terms((key, -scale*value) for key, value in direction.items())
+        kernel = Mul(*(a-b for c in columns for a, b in combinations(c, 2)))
+        block = mean**power*SymmetricSum(kernel**2, orbits.gens, evaluate=False)/factorial(n)
+        return orbits.to_sympy(scale)*block, residual
+    return None
+
+
+def _mean_contraction(coeff: "Coeff", orbits: Optional["Coeff"] = None) -> Optional["Expr"]:
     """Certify the difference from the diagonal by contracting all variables.
 
     On `x(t) = mean + t*(x-mean)`, the derivative of F is the sum of
@@ -836,6 +1092,10 @@ def _mean_contraction(coeff: "Coeff") -> Optional["Expr"]:
     => (a3+b3+c3+d3+e3)2-4/5(a6+b6+c6+d6+e6)-21((a+b+c+d+e)/5)6
 
     => s(a7+28a6b+224a5b2)-253s(1)(s(a)/s(1))7
+
+    => (a3+b3+c3+d3+e3)2-21/25(a6+b6+c6+d6+e6)-104/5((a+b+c+d+e)/5)6
+
+    => (a+b+c+d+e)2*((a3+b3+c3+d3+e3)2-4/5(a6+b6+c6+d6+e6)-21((a+b+c+d+e)/5)6)/25+1/60s((a-b)2(a-c)2(b-c)2(d-e)2)
     """
     n, degree = coeff.nvars, coeff.total_degree()
     if degree < 2:
@@ -843,47 +1103,47 @@ def _mean_contraction(coeff: "Coeff") -> Optional["Expr"]:
     diagonal = sum(coeff.rep.values(), coeff.domain.zero)
     if not _nonnegative(coeff, [diagonal]):
         return None
-    ring = coeff.ring
-    xs = ring.gens
-    a, b = xs[:2]
-    q, rem = (coeff.rep.diff(a)-coeff.rep.diff(b)).div(a-b)
-    if rem:
+    mean = Add(*coeff.gens)/n
+    center = coeff.to_sympy(diagonal)*mean**degree
+    if orbits is None:
+        orbits = _orbit_coeffs(coeff)
+    layers = _mean_weight_layers(orbits, degree)
+
+    a, b = coeff.gens[:2]
+    # Each unordered pair occurs in 2*(n-2)! permutations.
+    normalization = 2*n*factorial(n-2)
+
+    def sum_edges(weight: "Expr") -> "Expr":
+        if weight == 0:
+            return weight
+        return SymmetricSum((a-b)**2*weight, coeff.gens, evaluate=False)/normalization
+
+    if all(_nonnegative(coeff, layer.values()) for layer in layers):
+        return center + Add(*(mean**power*sum_edges(_edge_weight_rep(coeff, layer))
+                              for power, layer in enumerate(layers)))
+
+    def _integrate_layers(layers: Sequence[_EdgeWeight]) -> _EdgeWeight:
+        """Combine the Taylor layers with their mean powers in the marked basis."""
+        integrated = _EdgeWeight(coeff.domain, n)
+        for layer in reversed(layers):
+            integrated = integrated.mul_mean()
+            integrated += layer
+        return integrated
+
+    integrated = _integrate_layers(layers)
+    if _nonnegative(coeff, integrated.values()):
+        return center + sum_edges(_edge_weight_rep(coeff, integrated))
+
+    expanded = coeff.from_rep(_expand_edge_weight(coeff, integrated))
+    proof = structsos_nary_dense_partial_symmetric(expanded, need_reorder=False)
+    if proof is not None:
+        return center + sum_edges(proof.together())
+
+    peeled = _peel_mean_weight(orbits, integrated, mean, degree)
+    if peeled is None:
         return None
-
-    # Integrate the translation Taylor series. At order r the denominator
-    # before the common n*degree is (degree-1)*...*(degree-r).
-    derivatives = []
-    for r in range(degree-1):
-        if not q:
-            break
-        derivatives.append(q)
-        if r < degree-2:
-            q = sum((q.diff(x) for x in xs), ring.zero).quo_ground(degree-1-r)
-
-    s = Add(*coeff.gens)
-    center = coeff.to_sympy(diagonal)*s**degree/n**degree
-    terms = []
-    for r, derivative in enumerate(derivatives):
-        term = structsos_nary_dense_partial_symmetric(
-            coeff.from_rep(derivative), need_reorder=False)
-        if term is None:
-            break
-        terms.append(s**r*term/n**r)
-
-    x, y = coeff.gens[:2]
-
-    if len(terms) != len(derivatives):
-        # Test after combining all translation orders, allowing cancellation.
-        mean_poly = sum(xs, ring.zero).quo_ground(n)
-        integrated = ring.zero
-        for derivative in reversed(derivatives):
-            integrated = derivative+mean_poly*integrated
-        weight = structsos_nary_dense_partial_symmetric(coeff.from_rep(integrated), need_reorder=False)
-        if weight is None:
-            return None
-        terms = [weight]
-    return center + Add(*(SymmetricSum((x-y)**2*term.together(), coeff.gens, evaluate=False)
-            for term in terms))/(2*factorial(n-2)*n*degree)
+    block, residual = peeled
+    return center + block + sum_edges(_edge_weight_rep(coeff, residual))
 
 
 def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
@@ -984,16 +1244,16 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     degree = coeff.total_degree()
     hook = _hook_differences(orbits) if degree > 3 else None
     if hook is not None:
-        edges, schur_terms = hook
+        transfers, schur_terms = hook
         if not _hook_needs_lifting(schur_terms):
-            return _render_hook(orbits, edges, schur_terms)
+            return _render_hook(orbits, transfers, schur_terms)
 
     # Try original-degree heuristics before lifting the degree
     solution = _sweep(orbits, allow_multipliers=hook is None)
     if solution is None and hook is not None:
         return _render_hook(orbits, *hook)
     if solution is None:
-        solution = _mean_contraction(coeff)
+        solution = _mean_contraction(coeff, orbits)
     if solution is None:
         solution = _merge_means(coeff)
     if solution is None:
