@@ -1,10 +1,15 @@
 from random import shuffle, seed, randint, choices
+
+import pytest
+from sympy import Integer, Tuple
 from sympy.abc import a,b,c,d,x,y,z,w
 from sympy.combinatorics import Permutation, PermutationGroup, DihedralGroup, CyclicGroup, SymmetricGroup
 from sympy.core import Function, Symbol
 from sympy.simplify import signsimp
 from sympy.testing.pytest import slow
-from ..cyclic import CyclicSum, SymmetricSum, rewrite_symmetry
+
+from ..cyclic import CyclicProduct, CyclicSum, SymmetricSum, rewrite_symmetry
+
 
 def _get_random_perm_group(degree, perm_count):
     perms = []
@@ -15,10 +20,36 @@ def _get_random_perm_group(degree, perm_count):
     perm_group = PermutationGroup(*perms)
     return perm_group
 
+
 def _compare_replacement(val, replacement):
     val1 = val.doit().xreplace(replacement)
     val2 = val.xreplace(replacement).doit()
     return signsimp(val1 - val2).expand() == 0
+
+
+@pytest.mark.parametrize('operator', (CyclicSum, CyclicProduct))
+def test_cyclic_expr_new(operator):
+    for group in (CyclicGroup(1), CyclicGroup(2), CyclicGroup(4)):
+        with pytest.raises(ValueError, match='group degree'):
+            operator(a, (a, b, c), group)
+    with pytest.raises(TypeError, match='PermutationGroup'):
+        operator(a, (a, b, c), Permutation(0, 1, 2))
+    with pytest.raises(ValueError, match='distinct'):
+        operator(a, (a, a))
+
+    identity_group = PermutationGroup(Permutation(size=3))
+    for symbols, group in (((), None), ((a,), None), ((a, b, c), identity_group)):
+        result = operator(2, symbols, group)
+        assert isinstance(result, Integer) and result == 2
+
+        result = operator(2, symbols, group, evaluate=False)
+        assert isinstance(result, operator)
+        assert result.args[0] == 2
+        assert result.symbols == Tuple(*symbols)
+        assert result.perm_group.degree == len(symbols)
+        assert result.perm_group.order() == 1
+        assert result.doit() == 2
+
 
 def test_cyclic_sum_doit():
     assert CyclicSum(x+2, (x,), PermutationGroup(Permutation([0]))) == x + 2
@@ -45,6 +76,47 @@ def test_cyclic_sum_doit():
     val1 = CyclicSum(F(z,x,a,c,d,b,y), (x,d,y,c,z,a,b), SymmetricGroup(7))
     assert val1.args[1] == (a,b,c,d,x,y,z)
 
+    u, v, t = (Symbol(name, commutative=False) for name in ('u', 'v', 't'))
+    assert CyclicSum(u*t*v, (u, v)).doit() == u*t*v + v*t*u
+
+    expr = v*u**2
+    expected = a**2*u + a**2*v + a*u**2 + a*v**2 + u*v**2 + v*u**2
+    assert CyclicSum(expr, (a, u, v), SymmetricGroup(3)).doit() == expected
+
+
+def test_cyclic_product_doit():
+    symbols = (a, b, c)
+    for group, expected in (
+        (SymmetricGroup(3), 64*d**6*a**2*b**2*c**2),
+        (PermutationGroup(Permutation(0, 1, size=3)), 4*d**2*a*b),
+    ):
+        for evaluate in (True, False):
+            assert CyclicProduct(2*d*a, symbols, group, evaluate=evaluate).doit() == expected
+
+
+def test_cyclic_expr_is_commutative():
+    u, v = (Symbol(name, commutative=False) for name in ('u', 'v'))
+    assert CyclicSum(a, (a, b), evaluate=False).is_commutative is True
+    assert CyclicSum(u*v, (u, v)).is_commutative is False
+    assert CyclicSum(a, (a, u)).is_commutative is False
+    group = PermutationGroup(Permutation(1, 2, size=3))
+    assert CyclicSum(a, (a, u, v), group, evaluate=False).is_commutative is True
+
+    # cyclic product is not well-defined on non-commutative expressions
+    with pytest.raises(TypeError, match='commutative'):
+        CyclicProduct(a*u, (a, b, c))
+    with pytest.raises(TypeError, match='commutative'):
+        CyclicProduct(a, (a, b, u))
+
+
+def test_cyclic_product_as_content_primitive():
+    symbols = (a, b, c)
+    for group in (SymmetricGroup(3), PermutationGroup(Permutation(0, 1, size=3))):
+        expr = CyclicProduct(2*d*a, symbols, group, evaluate=False)
+        content, primitive = expr.as_content_primitive()
+        assert content == 2**group.order()
+        assert content * primitive.doit() == expr.doit()
+
 
 @slow
 def test_cyclic_sum_random_xreplace():
@@ -62,6 +134,7 @@ def test_cyclic_sum_random_xreplace():
                 subset = set(choices(symbols, k = randint(1, min(n, 4))))
                 subset = {s: 7 + i for i, s in enumerate(subset)}
                 assert _compare_replacement(val, subset), '%s(%s).xreplace(%s)'%(val.func, val.args, subset)
+
 
 def test_cyclic_sum_xreplace_preserve_structure():
     F = Function('F')
@@ -81,6 +154,7 @@ def test_cyclic_sum_xreplace_preserve_structure():
     p2 = PermutationGroup(Permutation(3,4,5)(0,1,2),Permutation(4,3),Permutation(0,1))
     val = CyclicSum(F(a,b,c,d,x,y,z), (x,y,z,a,b,c), p2)
     assert val.xreplace({F(b): b}) == val
+
 
 def test_cyclic_sum_xreplace_partial():
     F = Function('F')
@@ -103,6 +177,7 @@ def test_cyclic_sum_xreplace_partial():
     ]
     for replacement in replacements:
         assert _compare_replacement(val, replacement)
+
 
 def test_cyclic_sum_xreplace_nonsymbol():
     F = Function('F')

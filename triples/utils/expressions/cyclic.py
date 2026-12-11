@@ -96,6 +96,8 @@ def _replace_symbols(expr: Expr, replace_dict: Dict[Symbol, Symbol]) -> Expr:
 
 def _func_perm(func: Callable, expr: Expr,
         symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> Expr:
+    if perm_group.is_trivial:
+        return func(expr)
     new_args = [None] *  perm_group.order()
     for i, translation in enumerate(CyclicExpr._generate_all_translations(symbols, perm_group)):
         new_args[i] = _replace_symbols(expr, translation)
@@ -168,7 +170,8 @@ def _project_perm_group(perm_group, inds):
 
 class CyclicExpr(Expr):
     """
-    Represent cyclic expressions. The printing style for __str__ and __repr__
+    Represent cyclic sums and products of scalar expressions.
+    The printing style for __str__ and __repr__
     can be configured by global variable CyclicExpr.PRINT_WITH_PARENS and CyclicExpr.PRINT_FULL.
 
     This is a base class for CyclicSum and CyclicProduct, and should not be used directly.
@@ -176,7 +179,8 @@ class CyclicExpr(Expr):
     PRINT_WITH_PARENS = True
     PRINT_FULL = False
     DEFAULT_SYMBOLS = tuple(Symbol(_) for _ in ('a', 'b', 'c'))
-    is_commutative = True
+    _requires_commutative = False
+
     def __new__(cls, expr, *args, evaluate = None):
         if evaluate is None:
             evaluate = global_parameters.evaluate
@@ -189,47 +193,50 @@ class CyclicExpr(Expr):
             symbols, perm_group = args
         else:
             raise ValueError("Invalid arguments.")
-        if not all(isinstance(_, Symbol) for _ in symbols):
-            raise ValueError("Second argument should be a tuple of sympy symbols.")
+        symbols = tuple(symbols)
+        if not all(isinstance(s, Symbol) for s in symbols):
+            raise ValueError("Second argument should contain only SymPy symbols.")
         if len(set(symbols)) != len(symbols):
             raise ValueError("Symbols should be distinct.")
+        if perm_group is not None:
+            if not isinstance(perm_group, PermutationGroup):
+                raise TypeError("Third argument should be a PermutationGroup.")
+            if perm_group.degree != len(symbols):
+                raise ValueError("Permutation group degree must equal the number of symbols.")
 
+        expr = sympify(expr)
+        if not isinstance(expr, Expr):
+            raise TypeError("Cyclic expressions require a scalar expression.")
+        if cls._requires_commutative:
+            if any(s.is_commutative is not True for s in symbols):
+                raise TypeError("CyclicProduct requires commutative symbols.")
+            if expr.is_commutative is not True:
+                raise TypeError("CyclicProduct requires a commutative scalar expression.")
         if perm_group is None:
-            perm_group = CyclicGroup(len(symbols))
-        if perm_group.degree < 2 or perm_group.is_trivial:
-            return expr
+            if len(symbols) < 2:
+                perm_group = PermutationGroup(Permutation(size=len(symbols)))
+            else:
+                perm_group = CyclicGroup(len(symbols))
 
         if evaluate:
-            symbols = _std_symbols(symbols, perm_group)
-        symbols = sympify(tuple(symbols))
-
-        # set is_Atom to True to skip sympy simplification
-        # symbols.is_Atom = True
-        # perm_group.is_Atom = True
-
-        if evaluate:
-            expr = sympify(expr)
-            expr0 = expr
-            for translation in cls._generate_all_translations(symbols, perm_group, full=True):
-                # find the lexiographically smallest form up to permutation
-                # expr2 = signsimp(expr0.xreplace(translation)) # signsimp is unstable
-                # expr2 = expr0.xreplace(translation)
-
-                # expr2 = _replace_symbols(expr0, translation)
-                # if expr.compare(expr2) > 0:
-                #     expr = expr2
-                if _compare_translation_argwise(expr, translation) > 0:
-                    expr = _replace_symbols(expr0, translation)
-
-
+            if perm_group.is_trivial:
+                return expr
+            symbols = sympify(_std_symbols(symbols, perm_group))
             return cls._eval_simplify_(expr, symbols, perm_group)
-
-        obj = Expr.__new__(cls, expr, symbols, perm_group)
-        return obj
+        return Expr.__new__(cls, expr, sympify(symbols), perm_group)
 
     @classmethod
-    def _eval_simplify_(cls, *args, **kwargs):
-        return Expr.__new__(cls, *args, **kwargs)
+    def _canonicalize_expr(cls, expr, symbols, perm_group):
+        expr0 = expr
+        for translation in cls._generate_all_translations(symbols, perm_group, full=True):
+            if _compare_translation_argwise(expr, translation) > 0:
+                expr = _replace_symbols(expr0, translation)
+        return expr
+
+    @classmethod
+    def _eval_simplify_(cls, expr, symbols, perm_group):
+        expr = cls._canonicalize_expr(expr, symbols, perm_group)
+        return Expr.__new__(cls, expr, symbols, perm_group)
 
     @property
     def symbols(self):
@@ -467,7 +474,7 @@ class CyclicExpr(Expr):
 
 class CyclicSum(CyclicExpr):
     """
-    Represent cyclic sums.
+    Represent cyclic sums of scalar expressions, including noncommutative ones.
 
     Examples
     ========
@@ -553,8 +560,25 @@ class CyclicSum(CyclicExpr):
     def _eval_degenerate(cls, expr, perm_group: PermutationGroup):
         return expr * perm_group.order()
 
+    @staticmethod
+    def _preserves_symbol_commutativity(symbols, perm_group):
+        commutative = [s.is_commutative for s in symbols]
+        if all(commutative) or not any(commutative):
+            return True
+        return all(g(commutative) == commutative for g in perm_group.generators)
+
+    def _eval_is_commutative(self):
+        expr, symbols, perm_group = self.args
+        if self._preserves_symbol_commutativity(symbols, perm_group):
+            return expr.is_commutative
+        return self.doit(deep=False).is_commutative
+
     @classmethod
     def _eval_simplify_(cls, expr, symbols, perm_group: PermutationGroup):
+        # Changing a factor's commutativity can reorder a product on reconstruction.
+        if not cls._preserves_symbol_commutativity(symbols, perm_group):
+            return Expr.__new__(cls, expr, symbols, perm_group)
+        expr = cls._canonicalize_expr(expr, symbols, perm_group)
         if isinstance(expr, Number) or expr.free_symbols.isdisjoint(symbols):
             return cls._eval_degenerate(expr, perm_group)
 
@@ -564,7 +588,7 @@ class CyclicSum(CyclicExpr):
             # symbol_degrees = {}
 
             for arg in expr.args:
-                if is_cyclic_expr(arg, symbols, perm_group):
+                if arg.is_commutative is True and is_cyclic_expr(arg, symbols, perm_group):
                     cyc_args.append(arg)
 
                 # elif isinstance(arg, Symbol) and arg in symbols:
@@ -597,7 +621,8 @@ class CyclicSum(CyclicExpr):
 
 class CyclicProduct(CyclicExpr):
     """
-    Represent cyclic products.
+    Represent cyclic products of commutative scalar expressions over
+    commutative symbols.
 
     Examples
     ========
@@ -643,6 +668,8 @@ class CyclicProduct(CyclicExpr):
 
     precedence = PRECEDENCE['Mul']
     base_func = Mul
+    is_commutative = True
+    _requires_commutative = True
 
     def __new__(cls, expr, *args, **kwargs):
         obj = CyclicExpr.__new__(cls, expr, *args, **kwargs)
@@ -686,32 +713,37 @@ class CyclicProduct(CyclicExpr):
             return cls._eval_degenerate(expr, perm_group)
 
         if isinstance(expr, Mul):
-            cyc_args = list(filter(lambda x: is_cyclic_expr(x, symbols, perm_group), expr.args))
-            cyc_args = [arg ** len(symbols) for arg in cyc_args]
-            uncyc_args = list(filter(lambda x: not is_cyclic_expr(x, symbols, perm_group), expr.args))
-            obj0 = Mul(*[cls(arg, symbols, perm_group) for arg in uncyc_args])
-            obj = Mul(obj0, *cyc_args)
-            return obj
-        return Expr.__new__(cls, expr, symbols, perm_group)
+            factors = []
+            for arg in expr.args:
+                if is_cyclic_expr(arg, symbols, perm_group):
+                    factors.append(cls._eval_degenerate(arg, perm_group))
+                else:
+                    factors.append(cls._eval_simplify_(arg, symbols, perm_group))
+            return Mul(*factors)
+        return super()._eval_simplify_(expr, symbols, perm_group)
 
     def as_content_primitive(self, radical=False, clear=True):
         c, p = self.args[0].as_content_primitive(radical=radical, clear=clear)
         if c is S.One:
             return S.One, self
-        return c ** len(self.symbols), CyclicProduct(p, *self.args[1:])
+        return self._eval_degenerate(c, self.perm_group), self.func(p, *self.args[1:])
 
 
 def SymmetricSum(expr, symbols, **kwargs):
     """
     Shortcut to represent the symmetric sum of an expression with respect to all given symbols.
     """
-    return CyclicSum(expr, symbols, SymmetricGroup(len(symbols)), **kwargs)
+    symbols = tuple(symbols)
+    group = SymmetricGroup(len(symbols)) if symbols else None
+    return CyclicSum(expr, symbols, group, **kwargs)
 
 def SymmetricProduct(expr, symbols, **kwargs):
     """
     Shortcut to represent the symmetric product of an expression with respect to all given symbols.
     """
-    return CyclicProduct(expr, symbols, SymmetricGroup(len(symbols)), **kwargs)
+    symbols = tuple(symbols)
+    group = SymmetricGroup(len(symbols)) if symbols else None
+    return CyclicProduct(expr, symbols, group, **kwargs)
 
 
 setattr(LatexPrinter, '_print_CyclicSum', lambda self, expr: CyclicSum._str_latex(self, expr))
