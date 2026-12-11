@@ -7,8 +7,7 @@ from typing import (
     TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List,
     Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
 )
-from sympy import Add, Mul, QQ, ZZ, prod
-from sympy import true as SYMPY_TRUE
+from sympy import Add, Mul, ZZ, prod
 from sympy.utilities.iterables import multiset_permutations, partitions
 
 from ..utils import structsos_reorder_symmetry
@@ -65,10 +64,6 @@ class _ColumnLayout:
         for column in columns:
             by_height.setdefault(len(column), []).append(column)
         self._by_height = {height: tuple(group) for height, group in by_height.items()}
-
-    @property
-    def ring(self) -> "PolyRing":
-        return next(iter(self._by_height.values()))[0][0].ring
 
     @property
     def heights(self) -> Tuple[int, ...]:
@@ -137,24 +132,25 @@ def _nonnegative(coeff: "Coeff", values: Iterable[Any]) -> bool:
     return all(coeff.prove_implicit(v) for v in values)
 
 
-def _subtraction_scale(lhs: Mapping[_T, Any], rhs: Mapping[_T, Any]) -> Optional[Any]:
+def _subtraction_scale(coeff: "Coeff", lhs: Mapping[_T, Any], rhs: Mapping[_T, Any]) -> Optional[Any]:
     """Find the least `s >= 0` with `lhs - s*rhs` coefficientwise nonnegative.
 
     Missing entries are zero. Return None if the bounds are inconsistent.
     """
-    lower: Any = 0
+    zero = coeff.domain.zero
+    lower = zero
     upper: Optional[Any] = None
     for key in lhs.keys() | rhs.keys():
-        current, change = lhs.get(key, 0), rhs.get(key, 0)
+        current, change = lhs.get(key, zero), rhs.get(key, zero)
         if change:
             bound = current/change
-            if change < 0:
-                lower = max(lower, bound)
+            if not coeff.prove_implicit(change):
+                lower = max(lower, bound, key=coeff.wrap)
             else:
-                upper = bound if upper is None else min(upper, bound)
-        elif current < 0:
+                upper = bound if upper is None else min(upper, bound, key=coeff.wrap)
+        elif not coeff.prove_implicit(current):
             return None
-        if upper is not None and lower > upper:
+        if upper is not None and not coeff.prove_implicit(upper-lower):
             return None
     return lower
 
@@ -227,16 +223,18 @@ def _orbit_terms(orbits: "Coeff") -> Iterator[Tuple[_Exponents, Any]]:
 def _negative_leading_value(orbits: "Coeff") -> bool:
     """Detect a negative value of the leading coefficient in one variable.
 
-    For rational orbit coefficients, test its lexicographic leading term,
-    its value at the all-ones point, and its curvature there if the value
-    vanishes.
+    Test its lexicographic leading term, its value at the all-ones point,
+    and its curvature there if the value vanishes.
 
+    >>> from sympy import QQ, sqrt
     >>> from sympy.polys.rings import ring
     >>> from triples.utils.expressions import Coeff
-    >>> R, a, b, c = ring("a,b,c", "QQ")
-    >>> orbits = _orbit_coeffs(Coeff(a**6*(b**5 - 4*b**4*c + 3*b**3*c**2)))
+    >>> K = QQ.algebraic_field(sqrt(3))
+    >>> R, a, b, c = ring("a,b,c", K)
+    >>> seed = (a**6*(b**5 - 4*b**4*c + 3*b**3*c**2)).mul_ground(K.convert(2-sqrt(3)))
+    >>> orbits = _orbit_coeffs(Coeff.new(seed))
     >>> head = max(orbits.rep)
-    >>> orbits.rep[head] > 0
+    >>> orbits.wrap(orbits.rep[head]) > 0
     True
     >>> _negative_leading_value(orbits)
     True
@@ -244,7 +242,7 @@ def _negative_leading_value(orbits: "Coeff") -> bool:
     if orbits.is_zero:
         return False
     head = max(orbits.rep)
-    if orbits.rep[head] < 0:
+    if orbits.wrap(orbits.rep[head]) < 0:
         return True
     degree = head[0]
     marked_curvature = degree*(degree-1)
@@ -256,13 +254,11 @@ def _negative_leading_value(orbits: "Coeff") -> bool:
             weight = powers.count(degree)*value
             diagonal += weight
             curvature += weight*(sum(k*(k-1) for k in powers)-marked_curvature)
-    return diagonal < 0 or (diagonal == 0 and curvature < 0)
+    return bool(orbits.wrap(diagonal if diagonal else curvature) < 0)
 
 
 def _negative_binary_value(orbits: "Coeff") -> bool:
     """Check the exact margin at vectors with j ones and n-j zeros."""
-    if not orbits.is_rational:
-        return False
     zero = orbits.domain.zero
     totals: Dict[int, Any] = {}
     for key, v in _orbit_terms(orbits):
@@ -275,7 +271,7 @@ def _negative_binary_value(orbits: "Coeff") -> bool:
         for s in range(1, min(j, support)+1):
             probability = probability*(j-s+1)/(n-s+1)
             value += probability*totals.get(s, zero)
-        if value < 0:
+        if orbits.wrap(value) < 0:
             return True
     return False
 
@@ -357,7 +353,7 @@ def _balanced(xs: Sequence["PolyElement"], degree: int, *, average: bool = True)
 
 
 def _squarefree_pair_weight(
-    values: Sequence[Any], pairs: Sequence[_Column],
+    coeff: "Coeff", values: Sequence[Any], pairs: Sequence[_Column],
     singles: Sequence["PolyElement"],
 ) -> Optional["PolyElement"]:
     """Lift a binary form with at most one power per paired slot.
@@ -371,8 +367,9 @@ def _squarefree_pair_weight(
     Assume `D <= 3*len(singles)`.
 
     >>> from sympy.polys.rings import ring
+    >>> from triples.utils.expressions import Coeff
     >>> R, a, b, c, d, e = ring("a,b,c,d,e", "QQ")
-    >>> w = _squarefree_pair_weight((2, 4, 1), ((a, b), (c, d)), (e,))
+    >>> w = _squarefree_pair_weight(Coeff.new(R.one), (2, 4, 1), ((a, b), (c, d)), (e,))
     >>> w == e**2 + 2*a*b + (a+b)*(c+d)
     True
     """
@@ -384,7 +381,7 @@ def _squarefree_pair_weight(
         value = remaining[k]
         if not value:
             continue
-        if value < 0 or k > len(pairs):
+        if k > len(pairs) or not coeff.prove_implicit(value):
             return None
         t = min(k, degree-k)
         j, s = k-t, degree-k-t
@@ -400,7 +397,7 @@ def _squarefree_pair_weight(
 
 
 def _paired_column_weight(
-    values: Sequence[Any], pair: _Column,
+    coeff: "Coeff", values: Sequence[Any], pair: _Column,
     singles: Sequence["PolyElement"], capacity: int,
 ) -> Optional["PolyElement"]:
     """Lift a binary form by pairing coefficients on one column.
@@ -413,10 +410,10 @@ def _paired_column_weight(
     Greedily pair the largest index subject to the degree bounds.
 
     >>> from sympy.polys.rings import ring
+    >>> from triples.utils.expressions import Coeff
     >>> R, a, b, c = ring("a,b,c", "QQ")
-    >>> w = _paired_column_weight((1, 2, 1, 0), (a, b), (c,), 4)
-    >>> w == 2*a**2*b + 2*a*c**2
-    True
+    >>> _paired_column_weight(Coeff.new(R.one), (1, 2, 1, 0), (a, b), (c,), 4)
+    2*a**2*b + 2*a*c**2
     """
     degree = len(values)-1
     a, b = pair
@@ -438,7 +435,7 @@ def _paired_column_weight(
         if i == j:
             value = remaining.pop(i)
         else:
-            amount = min(remaining[i], remaining[j])
+            amount = min(remaining[i], remaining[j], key=coeff.wrap)
             value = 2*amount
             for k in (i, j):
                 remaining[k] -= amount
@@ -450,7 +447,7 @@ def _paired_column_weight(
 
 
 def _two_row_weight(
-    face: _Face, w: "PolyElement", layout: _ColumnLayout,
+    coeff: "Coeff", face: _Face, w: "PolyElement", layout: _ColumnLayout,
     capacity: int,
 ) -> Tuple[Optional["PolyElement"], int]:
     """Lift face = (z-u)**(2*p)*w for p paired columns.
@@ -463,11 +460,12 @@ def _two_row_weight(
     single-column coefficient pairing.
 
     >>> from sympy.polys.rings import ring
+    >>> from triples.utils.expressions import Coeff
     >>> R, z, u = ring("z,u", "QQ")
     >>> S, a, b, c = ring("a,b,c", "QQ")
     >>> restriction = (z**2-u**2)**2*(z**2+u**2)
     >>> face = _Face((2, 1), restriction)
-    >>> _two_row_weight(face, face.quotient(), _ColumnLayout(((a, b), (c,))), 6)
+    >>> _two_row_weight(Coeff.new(S.one), face, face.quotient(), _ColumnLayout(((a, b), (c,))), 6)
     (a**2 + b**2, 2)
     """
     pairs = layout.columns_at(2)
@@ -484,21 +482,21 @@ def _two_row_weight(
             return None, power
         w = quotient
         capacity //= power
-    if capacity < 2 or any(v < 0 for v in w.values()):
+    if capacity < 2 or not _nonnegative(coeff, w.values()):
         return None, power
     degree = sum(next(iter(w)))
     values = [w.get((degree-k, k), w.ring.domain.zero) for k in range(degree+1)]
     if capacity == 3 and degree <= 3*len(singles):
-        weight = _squarefree_pair_weight(values, pairs, singles)
+        weight = _squarefree_pair_weight(coeff, values, pairs, singles)
     else:
-        weight = _paired_column_weight(values, pairs[0], singles, capacity)
+        weight = _paired_column_weight(coeff, values, pairs[0], singles, capacity)
     if weight is not None and power > 1:
         weight = weight.ring.from_dict({tuple(e*power for e in key): v for key, v in weight.items()})
     return weight, power
 
 
 def _weight_from_leading_terms(
-    w: "PolyElement", ring: "PolyRing", row_order: _Exponents,
+    coeff: "Coeff", w: "PolyElement", row_order: _Exponents,
     lift_term: Callable[[_Exponents], Optional[_ColumnTerm]],
 ) -> Optional["PolyElement"]:
     """Peel the quotient using lifts with leading coefficient one in row order.
@@ -506,11 +504,11 @@ def _weight_from_leading_terms(
     Each lift returns the trace to subtract and the corresponding weight in
     the original variables. Both are scaled by the leading coefficient.
     """
-    weight = ring.zero
+    weight = coeff.ring.zero
     while w:
         head = max(w, key=lambda key: tuple(key[i] for i in row_order))
         value = w[head]
-        if value < 0:
+        if not coeff.prove_implicit(value):
             return None
         lifted = lift_term(head)
         if lifted is None:
@@ -522,7 +520,7 @@ def _weight_from_leading_terms(
 
 
 def _single_column_weight(
-    w: "PolyElement", layout: _ColumnLayout, capacity: int,
+    coeff: "Coeff", w: "PolyElement", layout: _ColumnLayout, capacity: int,
 ) -> Optional["PolyElement"]:
     """Lift a nonnegative sum of single-column monomial orbits.
 
@@ -534,13 +532,14 @@ def _single_column_weight(
     the column degree bounds.
 
     >>> from sympy.polys.rings import ring
+    >>> from triples.utils.expressions import Coeff
     >>> R, z, u, v = ring("z,u,v", "QQ")
     >>> S, a, b, c, d = ring("a,b,c,d", "QQ")
     >>> layout = _ColumnLayout(((a, b, c), (d,)))
-    >>> _single_column_weight(2*z**2 + u**2 + v**2, layout, 6)
+    >>> _single_column_weight(Coeff.new(S.one), 2*z**2 + u**2 + v**2, layout, 6)
     3*b**2 + d**2
     """
-    ring = layout.ring
+    ring = coeff.ring
     row_ring = w.ring
     heights, row_order = layout.heights, layout.row_order
 
@@ -561,11 +560,11 @@ def _single_column_weight(
         term = prod((x**e for x, e in zip(col, head)), ring.one)
         return row_ring.from_dict(terms), term.mul_ground(len(terms))
 
-    return _weight_from_leading_terms(w, ring, row_order, lift_term)
+    return _weight_from_leading_terms(coeff, w, row_order, lift_term)
 
 
 def _column_product_weight(
-    w: "PolyElement", layout: _ColumnLayout, capacity: int,
+    coeff: "Coeff", w: "PolyElement", layout: _ColumnLayout, capacity: int,
 ) -> Optional["PolyElement"]:
     """Lift using products of column elementary symmetric polynomials.
 
@@ -578,15 +577,16 @@ def _column_product_weight(
     of height h to satisfy the degree bounds.
 
     >>> from sympy.polys.rings import ring
+    >>> from triples.utils.expressions import Coeff
     >>> R, z, u, v = ring("z,u,v", "QQ")
     >>> S, a, b, c, d, e, f, g = ring("a,b,c,d,e,f,g", "QQ")
     >>> layout = _ColumnLayout(((a, b, c), (d, e, f), (g,)))
-    >>> w = _column_product_weight(z**2 + (z+u+v)**2, layout, 5)
+    >>> w = _column_product_weight(Coeff.new(S.one), z**2 + (z+u+v)**2, layout, 5)
     >>> w == g**2 + (a+b+c)*(d+e+f)
     True
     """
     elementary = lru_cache(None)(_elementary)
-    ring = layout.ring
+    ring = coeff.ring
     row_ring = w.ring
     # As in the single-column lift, start with the last column of each height.
     groups = [(start, h, layout.columns_at(h)[::-1]) for start, h in layout.row_groups]
@@ -610,11 +610,11 @@ def _column_product_weight(
                     used += exponent
         return trace, term
 
-    return _weight_from_leading_terms(w, ring, layout.row_order, lift_term)
+    return _weight_from_leading_terms(coeff, w, layout.row_order, lift_term)
 
 
 def _multirow_weights(
-    w: "PolyElement", layout: _ColumnLayout, capacity: int,
+    coeff: "Coeff", w: "PolyElement", layout: _ColumnLayout, capacity: int,
 ) -> Iterator["PolyElement"]:
     """Yield up to two column-weight lifts of a row polynomial.
 
@@ -625,19 +625,20 @@ def _multirow_weights(
     elementary symmetric polynomials for degree above one.
 
     >>> from sympy.polys.rings import ring
+    >>> from triples.utils.expressions import Coeff
     >>> R, z, u, v = ring("z,u,v", "QQ")
     >>> S, a, b, c, d = ring("a,b,c,d", "QQ")
-    >>> list(_multirow_weights(2*z+u+v, _ColumnLayout(((a, b, c), (d,))), 5))
+    >>> list(_multirow_weights(Coeff.new(S.one), 2*z+u+v, _ColumnLayout(((a, b, c), (d,))), 5))
     [3*b + d]
     """
-    if 2*(w.ring.ngens-1) > capacity or any(v < 0 for v in w.values()):
+    if 2*(w.ring.ngens-1) > capacity or not _nonnegative(coeff, w.values()):
         return
-    weight = _single_column_weight(w, layout, capacity)
+    weight = _single_column_weight(coeff, w, layout, capacity)
     if weight is not None:
         yield weight
     # For a linear quotient the two descriptions use the same column sums.
     if sum(next(iter(w))) > 1:
-        weight = _column_product_weight(w, layout, capacity)
+        weight = _column_product_weight(coeff, w, layout, capacity)
         if weight is not None:
             yield weight
 
@@ -655,7 +656,8 @@ def _symmetric_column_lift(
             return ring.from_dict({k+(0,)*(ring.ngens-len(k)): v for k, v in poly.items()})
         if _nonnegative(coeff, w.values()):
             yield [(embed(w), ring.one)]
-        elif coeff.is_rational:
+        elif coeff.domain.is_QQ:
+            # Square-free factorization can be expensive over algebraic fields.
             exponent = tuple(map(min, zip(*w)))
             monomial = w.ring.from_dict({exponent: coeff.domain.one})
             scalar, factors = w.exquo(monomial).sqf_list()
@@ -934,7 +936,7 @@ def _face_candidates(
         for terms in lift(orbits, w, layout):
             yield column_block(terms)
 
-    if k == 1 and degree > 1 and orbits.domain.is_Field and _nonnegative(orbits, w.values()):
+    if k == 1 and degree > 1 and _nonnegative(orbits, w.values()):
         value = w.LC
         mean = orbits.symmetric_sum(orbits.gens[0])/permutations
         yield _FaceLift(_mean_power_orbits(orbits, value),
@@ -964,14 +966,14 @@ def _face_candidates(
                     block = _hook_orbits_from_coordinates(orbits, coordinates)
                     yield _FaceLift(block, partial(_render_hook, orbits, transfers, schur_terms))
 
-    if orbits.domain.is_QQ and k >= 2 and any(next(iter(w))):
+    if k >= 2 and any(next(iter(w))):
         capacity = max(orbits.rep)[0]
         if k == 2:
-            weight, power = _two_row_weight(face, w, layout, capacity)
+            weight, power = _two_row_weight(orbits, face, w, layout, capacity)
             if weight is not None:
                 yield column_block([(weight, ring.one)], power)
         else:
-            for weight in _multirow_weights(w, layout, capacity):
+            for weight in _multirow_weights(orbits, w, layout, capacity):
                 yield column_block([(weight, ring.one)])
 
 
@@ -987,7 +989,7 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
     def visit(start: int, residual: "Coeff") -> Optional[List["Expr"]]:
         if residual.is_zero:
             return []
-        if residual.is_rational and _negative_leading_value(residual):
+        if _negative_leading_value(residual):
             return None
         if _negative_binary_value(residual):
             return None
@@ -1237,7 +1239,7 @@ def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_HookTransfers, _SchurT
     => 3125(a6+b6+c6+d6+e6+f6-6abcdef)-(a+b+c+d+e+f)6+46656abcdef
     """
     n, d = orbits.nvars, orbits.total_degree()
-    if d < 3 or not orbits.is_rational or sum(orbits.rep.values(), orbits.domain.zero):
+    if d < 3 or sum(orbits.rep.values(), orbits.domain.zero):
         return None
     length = min(d, n)
     terminal = d-length+1
@@ -1249,10 +1251,11 @@ def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_HookTransfers, _SchurT
         if s == 1 or powers[1] == 1:
             hooks[s] += v
         else:
-            if v > 0 and powers[0] < terminal:
+            negative = not orbits.prove_implicit(v)
+            if not negative and powers[0] < terminal:
                 return None
-            hooks[s if v < 0 else length] += v
-            nonhooks.append((powers, v))
+            hooks[s if negative else length] += v
+            nonhooks.append((powers, v, negative))
 
     # The first prefix sum gives D_s coordinates. A second prefix sum
     # gives the coordinates in C_1,...,C_(L-2),D_(L-1) used on the axis.
@@ -1267,8 +1270,8 @@ def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_HookTransfers, _SchurT
         key = (i, j, tail)
         transfers[key] = transfers.get(key, zero) + weight
 
-    for powers, v in nonhooks:
-        if v < 0:
+    for powers, v, negative in nonhooks:
+        if negative:
             # Move excess units to the largest slot, recording the reverse transfers.
             head = powers[0]
             for j, exponent in enumerate(powers[1:], 1):
@@ -1479,14 +1482,16 @@ def _peel_mean_weight(
     orbits: "Coeff", weight: _EdgeWeight, mean: "Expr", degree: int,
 ) -> Optional[Tuple["Expr", _EdgeWeight]]:
     """Find a squared column kernel with a nonnegative residual edge weight."""
-    if not orbits.domain.is_QQ or degree < 4:
+    if degree < 4:
         return None
-    deficits = [key for key, value in weight.items() if value < 0]
+    deficits = [key for key, value in weight.items() if not orbits.prove_implicit(value)]
     if not deficits:
         return None
     # At (a,b,c,...)=(0,0,1,0,...), every kernel below vanishes along the
     # contraction. Its marked Hessian on that path is nonnegative.
-    if weight.get((0, 0, 0, (degree-2,)), QQ.zero) < 0:
+    domain = orbits.domain
+    zero = domain.zero
+    if not orbits.prove_implicit(weight.get((0, 0, 0, (degree-2,)), zero)):
         return None
     n = orbits.nvars
 
@@ -1494,8 +1499,8 @@ def _peel_mean_weight(
     def column_square(height: int) -> Tuple[Tuple[_Exponents, Any], ...]:
         # The signed orbit of the leading monomial is the Vandermonde.
         # After symmetrizing its square, fix one of the two alternating sums.
-        ring = QQ.poly_ring(*orbits.gens[:height]).ring
-        lead = ring.term_new(tuple(range(height-1, -1, -1)), QQ(factorial(height)))
+        ring = domain.poly_ring(*orbits.gens[:height]).ring
+        lead = ring.term_new(tuple(range(height-1, -1, -1)), domain.convert(factorial(height)))
         column = _orbit_coeffs(orbits.from_rep(lead*_vandermonde(ring.gens)))
         return tuple(_orbit_terms(column))
 
@@ -1504,7 +1509,7 @@ def _peel_mean_weight(
             # Neither the constant kernel nor one squared edge repairs a negative coordinate.
             continue
         columns = [c for c in _columns(orbits.gens, shape) if len(c) > 1]
-        kernel_orbits: Dict[_Exponents, Any] = {(): QQ.one}
+        kernel_orbits: Dict[_Exponents, Any] = {(): domain.one}
         kernel_degree = 0
         for c in columns:
             height = len(c)
@@ -1513,7 +1518,7 @@ def _peel_mean_weight(
             for left, v in kernel_orbits.items():
                 for right, w in column_square(height):
                     orbit_key = tuple(sorted(left+right, reverse=True))
-                    combined[orbit_key] = combined.get(orbit_key, QQ.zero) + v*w
+                    combined[orbit_key] = combined.get(orbit_key, zero) + v*w
             kernel_orbits = {key: value for key, value in combined.items() if value}
         rep = orbits.ring.from_dict({key+(0,)*(n-len(key)): v for key, v in kernel_orbits.items()})
         # Translation invariance makes the integrated weight Q/kernel_degree.
@@ -1521,9 +1526,9 @@ def _peel_mean_weight(
         power = degree-kernel_degree
         for _ in range(power):
             direction = direction.mul_mean()
-        if any(direction.get(key, QQ.zero) >= 0 for key in deficits):
+        if any(orbits.prove_implicit(direction.get(key, zero)) for key in deficits):
             continue
-        scale = _subtraction_scale(weight, direction)
+        scale = _subtraction_scale(orbits, weight, direction)
         if not scale:
             continue
         residual = weight.copy()
@@ -1664,8 +1669,8 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     `(t_i-t_j)**(2*min(lambda_i,lambda_j))` for each pair of block values.
     Divide out these factors and lift the quotient as weighted squares.
     The singleton-axis quotient can also be lifted using hook differences.
-    For rational coefficients, check the leading coefficient of the
-    residual and use its single-variable degree to bound column weights.
+    Check the leading coefficient of the residual and use its
+    single-variable degree to bound column weights.
     Subtract the permutation average in monomial-orbit coordinates. A zero
     residual certifies the identity on the entire space.
 
@@ -1760,10 +1765,8 @@ def structsos_nary_dense_partial_symmetric(coeff: "Coeff", real: int = 1) -> Opt
     ring = domain.ring
 
     def prove_implicit(value: "PolyElement") -> bool:
-        # Tail variables are nonnegative. Require a definite proof of each
-        # scalar coefficient before using the parameter polynomial as a weight.
-        signs = map(coeff.prove_implicit, value.values())
-        return all(sign is True or sign is SYMPY_TRUE for sign in signs)
+        # Tail variables are nonnegative, so certify the scalar coefficients.
+        return _nonnegative(coeff, value.values())
 
     def prove(value: "PolyElement") -> Optional["Expr"]:
         return value.as_expr() if prove_implicit(value) else None
