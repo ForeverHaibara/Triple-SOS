@@ -30,5 +30,7 @@ def structsos_nary_cubic_symmetric(coeff: "Coeff", real: int = True) -> Optional
     zero = coeff.domain.zero
     alpha, beta = axis.get((0,), zero), axis.get((1,), zero)
 
-    from .dense_symmetric import _linear_vandermonde_layer
-    return _linear_vandermonde_layer(coeff, 2, alpha, beta)
+    from .dense_symmetric import _linear_vandermonde_renderer
+    renderer = _linear_vandermonde_renderer(coeff, 2, alpha, beta,
+                                            allow_multipliers=True)
+    return renderer() if renderer is not None else None
