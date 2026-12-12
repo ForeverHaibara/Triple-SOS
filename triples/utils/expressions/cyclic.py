@@ -1235,6 +1235,114 @@ except ImportError:
     pass
 
 
+def _signed_key(expr: Expr, translation: dict, ids: dict) -> int:
+    """Intern an arithmetic tree up to sign, after relabelling its leaves.
+
+    All candidates in a rewrite share the same table of positive IDs.
+    Equal absolute IDs certify equality up to sign. For example, a-b and
+    b-a receive opposite IDs, so their squares receive the same ID.
+    """
+    sign = 1
+    if expr.is_Atom:
+        key = translation.get(expr, expr)
+        if expr.is_Rational and expr.p < 0:
+            sign, key = -1, -expr
+    elif type(expr) is Add:
+        args = tuple(sorted(_signed_key(a, translation, ids) for a in expr.args))
+        # Negating a sum reverses the order of its sorted signed IDs.
+        opposite = tuple(-i for i in reversed(args))
+        if opposite < args:
+            sign, args = -1, opposite
+        key = (Add, args)
+    elif type(expr) is Mul:
+        factors = []
+        for arg in expr.args:
+            if arg is S.NegativeOne:
+                sign = -sign
+                continue
+            i = _signed_key(arg, translation, ids)
+            if i < 0:
+                sign = -sign
+            factors.append(abs(i))
+        if len(factors) == 1:
+            return sign * factors[0]
+        if expr.is_commutative:
+            factors.sort()
+        key = (Mul, tuple(factors))
+    elif type(expr) is Pow and expr.exp.is_Integer:
+        base = _signed_key(expr.base, translation, ids)
+        if base < 0 and expr.exp.p % 2:
+            sign = -1
+        key = (Pow, abs(base), expr.exp)
+    else:
+        # In particular, never pull a sign through a fractional power.
+        key = _replace_symbols(expr, translation)
+    return sign * ids.setdefault(key, len(ids) + 1)
+
+
+def _signed_orbit(body: Expr, generators, ids: dict):
+    """Traverse the orbit modulo signs, following generators once per class."""
+    orbit = set()
+    # A transporter only needs to record the images of the original support.
+    stack = [{s: s for s in body.atoms(Symbol) if s in generators[0]}]
+    while stack:
+        translation = stack.pop()
+        i = _signed_key(body, translation, ids)
+        if i in orbit:
+            continue
+        orbit.add(i)
+        if -i in orbit:
+            # Both orientations have the same neighbours modulo signs.
+            continue
+        for g in generators:
+            stack.append({s: g[t] for s, t in translation.items()})
+    return orbit
+
+
+def _merge_subgroup_orbits(expr: Expr) -> Expr:
+    """
+    Merge terms from one subgroup decomposition up to sign and relabelling.
+
+    >>> from sympy.abc import a, b, c
+    >>> x = CyclicSum((a-b)**2) + CyclicSum((a-c)**2); x
+    Σ((a - b)**2) + Σ((a - c)**2)
+    >>> _merge_subgroup_orbits(x)
+    2*(Σ((a - b)**2))
+    """
+    aggregates = expr.atoms(CyclicExpr)
+    terms = [t for t in aggregates if t.args[0].has(Add)]
+    if not terms:
+        return expr
+    symbols, subgroup = terms[0].args[1:]
+    is_sum = isinstance(terms[0], CyclicSum)
+    odd_order = subgroup.order() % 2
+    if len(terms) == 1 and (not is_sum or odd_order):
+        return expr
+
+    generators = list(CyclicExpr._generate_all_translations(tuple(symbols), subgroup, full=False))
+    ids: Dict[object, int] = {}
+    representatives = {}
+    replacements = {}
+    for term in sorted(terms, key=_compare_key):
+        i = _signed_key(term.args[0], {}, ids)
+        if abs(i) not in representatives:
+            orbit = _signed_orbit(term.args[0], generators, ids)
+            # If some h sends the body to its negative, its group sum vanishes.
+            cancels = is_sum and any(-j in orbit for j in orbit)
+            for j in orbit:
+                representatives[abs(j)] = (S.Zero if cancels else term, j)
+        target, j = representatives[abs(i)]
+        if target != term:
+            # A sign scales a sum once and a product |H| times.
+            replacements[term] = -target if i != j and (is_sum or odd_order) else target
+    if not replacements:
+        return expr
+    # Stop xreplace at every aggregate, including those kept as representatives.
+    for term in aggregates:
+        replacements.setdefault(term, term)
+    return expr.xreplace(replacements)
+
+
 def _rewrite_subgroup(
     x: CyclicExpr,
     symbols: Sequence[Symbol],
@@ -1272,7 +1380,7 @@ def _rewrite_subgroup(
     terms = []
     for indices in _coset_representatives(group, subgroup):
         translation = dict(zip(symbols, _permute_sequence(symbols, indices)))
-        image = _replace_symbols(body, translation)
+        image = _relabel(body, symbols, group, translation)
         terms.append(x.func(image, symbols, subgroup))
     return x.base_func(*terms)
 
@@ -1306,8 +1414,7 @@ def rewrite_symmetry(expr: Expr, symbols: Sequence[Symbol], perm_group: Permutat
     >>> rewritten = rewrite_symmetry(expr, (a,b,c,d), CyclicGroup(4))
     >>> rewritten
     (CyclicProduct((a - b)**2, (a, b, c, d), PermutationGroup([
-        (0 1 2 3)])))**2*(CyclicProduct((a - c)**2, (a, b, c, d), PermutationGroup([
-        (0 1 2 3)])))**2*(CyclicProduct((a - d)**2, (a, b, c, d), PermutationGroup([
+        (0 1 2 3)])))**4*(CyclicProduct((a - c)**2, (a, b, c, d), PermutationGroup([
         (0 1 2 3)])))**2 + 2*(CyclicSum((a*c - b*d)**2, (a, b, c, d), PermutationGroup([
         (0 1 2 3)])))
     >>> rewritten.find(PermutationGroup)
@@ -1345,7 +1452,8 @@ def rewrite_symmetry(expr: Expr, symbols: Sequence[Symbol], perm_group: Permutat
             x = x.func(body, x.symbols, x.perm_group, evaluate=False)
         if group is not None and perm_group.is_subgroup(group) \
                 and _preserves_symbol_assumptions(symbols, group):
-            return _rewrite_subgroup(x, symbols, group, perm_group)
+            result = _rewrite_subgroup(x, symbols, group, perm_group)
+            return _merge_subgroup_orbits(result) if body.has(Add) else result
         return x.doit(deep=False)
 
     return expr.replace(lambda x: isinstance(x, CyclicExpr), rewrite)

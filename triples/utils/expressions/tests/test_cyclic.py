@@ -435,6 +435,34 @@ def test_rewrite_symmetry_subgroup(operator):
     assert rewrite_symmetry(value, coords, swap) == value.doit()
 
 
+def test_rewrite_symmetry_signs():
+    symbols = (a, b, c)
+    cyclic = CyclicGroup(3)
+    for body in ((a-b)**2, a*(b-c)**2, (a-b)*(b-c), (a-b)**2/(a+b),
+                 (a-b)**2+(b-c)**2, (a**2-b**2)**2):
+        result = rewrite_symmetry(SymmetricSum(body, symbols), symbols, cyclic)
+        assert result == 2*CyclicSum(body)
+
+    swap = PermutationGroup(Permutation(0, 1, size=3))
+    for body in ((a-b)**3, (a-b)**-3, (a-b)*(b-c)*(c-a)):
+        value = SymmetricSum(body, symbols)
+        assert rewrite_symmetry(value, symbols, cyclic) == 0
+        assert rewrite_symmetry(value, symbols, swap) == 0
+
+    product = CyclicProduct(a-b, symbols, SymmetricGroup(3))
+    assert rewrite_symmetry(product, symbols, cyclic) == -CyclicProduct(a-b)**2
+
+    # A reversal inside a square root cannot be pulled out as a sign.
+    body = (a-b)**(Integer(1)/2)
+    result = rewrite_symmetry(SymmetricSum(body, symbols), symbols, cyclic)
+    assert result == CyclicSum(body) + CyclicSum((a-c)**(Integer(1)/2))
+
+    symbols = (a, b, c, d)
+    product = CyclicProduct(a-b, symbols, SymmetricGroup(4))
+    result = rewrite_symmetry(product, symbols, CyclicGroup(4))
+    assert result == CyclicProduct(a-b, symbols)**4 * CyclicProduct(a-c, symbols)**2
+
+
 def test_rewrite_symmetry_supergroup():
     symbols = (a, b, c)
     group = SymmetricGroup(3)
@@ -479,3 +507,8 @@ def test_rewrite_symmetry_large_group(monkeypatch):
         assert result.doit() == source.doit()
     source = CyclicSum(symbols[0], symbols, cyclic)
     assert rewrite_symmetry(source, symbols, group) == SymmetricSum(symbols[0], symbols)/index
+
+    source = SymmetricSum((symbols[0]-symbols[1])**2, symbols)
+    result = rewrite_symmetry(source, symbols, cyclic)
+    # Each of the four unoriented distances represents two ordered distances.
+    assert result == 10080 * sum(CyclicSum((symbols[0]-s)**2, symbols) for s in symbols[1:5])
