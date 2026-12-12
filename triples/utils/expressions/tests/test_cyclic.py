@@ -1,14 +1,16 @@
 from random import shuffle, seed, randint, choices
 
 import pytest
-from sympy import Abs, Add, Integer, Integral, Tuple
+from sympy import Abs, Add, Dummy, Integer, Integral, Mul, Tuple
 from sympy.abc import a,b,c,d,x,y,z,w
-from sympy.combinatorics import Permutation, PermutationGroup, DihedralGroup, CyclicGroup, SymmetricGroup
+from sympy.combinatorics import (
+    AlternatingGroup, CyclicGroup, DihedralGroup, Permutation, PermutationGroup, SymmetricGroup,
+)
 from sympy.core import Function, Symbol
 from sympy.core.rules import Transform
 from sympy.simplify import signsimp
 
-from ..cyclic import CyclicProduct, CyclicSum, SymmetricSum, rewrite_symmetry
+from ..cyclic import CyclicProduct, CyclicSum, SymmetricSum, _std_symbols, rewrite_symmetry
 
 
 def _get_random_perm_group(degree, perm_count):
@@ -51,7 +53,45 @@ def test_cyclic_expr_new(operator):
         assert result.doit() == 2
 
 
-def test_cyclic_sum_doit():
+def test_std_symbols():
+    symbols = (d, c, a, x, b)
+    for group in (CyclicGroup(5), DihedralGroup(5), AlternatingGroup(5)):
+        images = [tuple(p(symbols)) for p in group.generate()]
+        expected = min(images, key=lambda image: tuple(s.name for s in image))
+        assert _std_symbols(symbols, group) == expected
+        assert _std_symbols(expected, group) == expected
+
+    # duplicate names but different types
+    symbols = (a, Symbol('a', positive=True), Dummy('a'), Dummy('a'))
+    group = SymmetricGroup(4)
+    assert _std_symbols(symbols, group) == _std_symbols(symbols[::-1], group)
+
+
+@pytest.mark.parametrize('operator', (CyclicSum, CyclicProduct))
+def test_cyclic_expr_canonicalize_expr(operator):
+    assert operator(a+b) == operator(a+c) == operator(b+c)
+    assert operator(a+(b-c)**2) == operator(b+(c-a)**2)
+    assert operator(a*b) == operator(a*c) == operator(b*c)
+    assert operator(a*(b-c)**2) == operator(b*(c-a)**2)
+
+    symbols = (a, b, c, d)
+    assert operator((c-d)**2, symbols).args[0] == (a-b)**2
+    for group in (CyclicGroup(4), DihedralGroup(4), SymmetricGroup(4)):
+        inner = CyclicSum((a-b)**2, symbols, group)
+        for expr in ((a-5*b+c-2*d)**2, (a*b-5*b*c+c*d-2*d*a)**2, (a**b+c**d)**2,
+                     (inner+c-2*d)**2, (inner*a+b**2+c*d)**2):
+            images = [expr.xreplace(dict(zip(symbols, p(symbols)))) for p in group.generate()]
+            result = operator(expr, symbols, group)
+            assert result.args[0] in images
+            assert all(operator(image, symbols, group) == result for image in images)
+            assert result.doit(deep=False) == operator.base_func(*images)
+
+    positive = Symbol('p', positive=True)
+    expr = operator(Abs(x), (positive, x))
+    assert expr.doit() == operator.base_func(positive, Abs(x))
+
+
+def test_cyclic_expr_doit():
     assert CyclicSum(x+2, (x,), PermutationGroup(Permutation([0]))) == x + 2
 
     assert CyclicSum(a**3*b**2*c, (x,y,z,w), DihedralGroup(4)) == 8*a**3*b**2*c
@@ -76,15 +116,21 @@ def test_cyclic_sum_doit():
     val1 = CyclicSum(F(z,x,a,c,d,b,y), (x,d,y,c,z,a,b), SymmetricGroup(7))
     assert val1.args[1] == (a,b,c,d,x,y,z)
 
-    u, v, t = (Symbol(name, commutative=False) for name in ('u', 'v', 't'))
+    # nested
+    inner = CyclicSum(a, (a, b, c))
+    outer = CyclicSum(inner**2, (a, b, c), SymmetricGroup(3))
+    assert outer.doit(deep=False).has(CyclicSum)
+    assert outer.doit() == Add(*([(a+b+c)**2] * 6))
+
+    # noncommutative
+    u, v, t = (Symbol(name, commutative=False) for name in 'uvt')
     assert CyclicSum(u*t*v, (u, v)).doit() == u*t*v + v*t*u
 
-    expr = v*u**2
-    expected = a**2*u + a**2*v + a*u**2 + a*v**2 + u*v**2 + v*u**2
-    assert CyclicSum(expr, (a, u, v), SymmetricGroup(3)).doit() == expected
+    val1 = v*u**2
+    val2 = a**2*u + a**2*v + a*u**2 + a*v**2 + u*v**2 + v*u**2
+    assert CyclicSum(val1, (a, u, v), SymmetricGroup(3)).doit() == val2
 
-
-def test_cyclic_product_doit():
+    # cyclic product
     symbols = (a, b, c)
     for group, expected in (
         (SymmetricGroup(3), 64*d**6*a**2*b**2*c**2),
@@ -92,6 +138,40 @@ def test_cyclic_product_doit():
     ):
         for evaluate in (True, False):
             assert CyclicProduct(2*d*a, symbols, group, evaluate=evaluate).doit() == expected
+
+    symbols = (a, b, c, d, x, y)
+    group = PermutationGroup(Permutation(0, 1, 2, 3)(4, 5), Permutation(0, 1)(4, 5))
+    for operator in (CyclicSum, CyclicProduct):
+        # The action on the first four points is coupled to the last two.
+        for expr in (F(a), F(a, b), F(b, a, y), F(a+b), F(z), Integral(a, (a, 0, 1))):
+            terms = [expr.xreplace(dict(zip(symbols, p(symbols)))) for p in group.generate()]
+            expected = operator.base_func(*terms)
+            for evaluate in (True, False):
+                result = operator(expr, symbols, group, evaluate=evaluate)
+                assert result.doit(deep=False) == expected
+
+
+def test_cyclic_expr_doit_large_group(monkeypatch):
+    symbols = tuple(Symbol('x%d' % i) for i in range(9))
+    F = Function('F')
+    terms = [F(s, t) for s in symbols for t in symbols if s != t]
+    groups = (SymmetricGroup(9), AlternatingGroup(9))
+    generate = PermutationGroup.generate
+
+    def generate_subgroup(self, *args, **kwargs):
+        # do not allow .generate() on S9 or A9
+        assert self not in groups
+        return generate(self, *args, **kwargs)
+    monkeypatch.setattr(PermutationGroup, 'generate', generate_subgroup)
+
+    for group in groups:
+        multiplicity = group.order() // len(terms)
+        expr = F(symbols[-1], symbols[-2])
+        total = CyclicSum(expr, symbols[::-1], group)
+        assert total.args[0] == F(symbols[0], symbols[1])
+        assert total.doit() == multiplicity * Add(*terms)
+        assert CyclicProduct(expr, symbols, group).doit() == Mul(*terms)**multiplicity
+        assert CyclicSum(Add(*symbols), symbols, group).doit() == group.order() * Add(*symbols)
 
 
 def test_cyclic_expr_is_commutative():
@@ -245,7 +325,7 @@ def test_cyclic_sum_xreplace_misc():
     assert result == 3*Integral(y, (y, 0, 1))
 
 
-def test_cyclic_sum_xreplace_stabilizer(monkeypatch):
+def test_cyclic_sum_xreplace_large_group(monkeypatch):
     symbols = tuple(Symbol('x%d' % i) for i in range(8))
     a, b = symbols[:2]
     group = SymmetricGroup(len(symbols))

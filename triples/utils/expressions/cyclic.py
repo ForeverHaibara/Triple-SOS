@@ -2,9 +2,12 @@
 This module contains the customized classes for cyclic expressions, involving
 CyclicExpr, CyclicSum and CyclicProduct.
 """
+from functools import cmp_to_key, lru_cache
 from importlib import import_module
+from itertools import permutations, product
+from math import factorial
 from numbers import Number
-from typing import Tuple, Callable, Dict
+from typing import Tuple, Callable, Dict, Set, Sequence
 
 import sympy as sp # for hijacking default behaviors of sympy
 from sympy import sympify, S, Mul, Add, Pow, Symbol, Expr, Basic
@@ -36,15 +39,21 @@ def _leading_symbol(expr: Expr) -> Symbol:
 
 
 def is_cyclic_expr(expr: Expr, symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> bool:
-    symbols = _std_symbols(symbols, perm_group)
-    if expr.free_symbols.isdisjoint(symbols):
+    return _is_cyclic_expr(expr, _std_symbols(symbols, perm_group), perm_group)
+
+
+def _is_cyclic_expr(expr, symbols, perm_group):
+    """Check invariance with symbols already in standard order."""
+    if type(expr) is Symbol:
+        return expr not in symbols
+    if not expr.has(*symbols):
         return True
     if hasattr(expr, '_eval_is_cyclic') and expr._eval_is_cyclic(symbols, perm_group):
         return True
     if isinstance(expr, (Add, Mul)):
-        return all(is_cyclic_expr(arg, symbols, perm_group) for arg in expr.args)
+        return all(_is_cyclic_expr(arg, symbols, perm_group) for arg in expr.args)
     if isinstance(expr, Pow) and expr.args[1].is_constant():
-        return is_cyclic_expr(expr.args[0], symbols, perm_group)
+        return _is_cyclic_expr(expr.args[0], symbols, perm_group)
     return False
 
 
@@ -54,32 +63,57 @@ def _permute_sequence(sequence, indices):
 
 
 @cacheit
+def _default_group(degree: int) -> PermutationGroup:
+    if degree < 2:
+        return PermutationGroup(Permutation(size=degree))
+    return CyclicGroup(degree)
+
+
+def _stabilizer_transversals(group: PermutationGroup, points: Sequence[int]):
+    """Yield orbit transversals for the successive pointwise stabilizers."""
+    # A strong generating set lets us obtain each stabilizer by filtering.
+    _, generators = group.schreier_sims_incremental(base=list(points))
+    for i in points:
+        if not generators:
+            break
+        subgroup = PermutationGroup(generators)
+        yield [p._array_form for p in subgroup.orbit_transversal(i)]
+        generators = [g for g in generators if g._array_form[i] == i]
+
+
+@cacheit
 def _std_seq(p: Tuple, perm_group: PermutationGroup) -> Tuple:
     """
-    Return `p o g o p^{-1}` where g is in the perm_group and `g o p^{-1}`
-    has minimum lexicographical order.
+    Given the indices p that sort a sequence of distinct values, return the
+    group element sending the sequence to its lexicographically least image.
     """
-    if len(p) == 0:
-        return ()
-    # elif len(perm_group.args) == 1 and \
-    #         perm_group.args[0].array_form == list(range(1, len(p))) + [0]:
-    #     # inv_p = ...
-    #     i = p.index(0)
-    #     # return tuple(p[i:] + p[:i])
-    elif perm_group.is_symmetric:
+    if p == tuple(range(len(p))) or perm_group.is_symmetric:
         return p
 
-    inv_p = [0] * len(p)
+    ranks = [0] * len(p)
     for i, j in enumerate(p):
-        inv_p[j] = i
+        ranks[j] = i
 
-    p2 = min(_permute_sequence(inv_p, indices) for indices in perm_group.generate(af=True))
-    return tuple(p[i] for i in p2)
+    # Each level fixes the preceding positions. Distinct ranks make the
+    # best choice at this position unique, so no backtracking is needed.
+    for i, transversal in enumerate(_stabilizer_transversals(perm_group, range(len(p)))):
+        step = min(transversal, key=lambda g: ranks[g[i]])
+        ranks = _permute_sequence(ranks, step)
+    return tuple(p[i] for i in ranks)
 
-def _std_symbols(symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> PermutationGroup:
-    p = sorted(range(len(symbols)), key = lambda i: symbols[i].name)
+
+@cacheit
+def _std_symbols(symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> Tuple[Symbol, ...]:
+    names = [s.name for s in symbols]
+    if len(set(names)) == len(symbols):
+        p = sorted(range(len(symbols)), key=names.__getitem__)
+    else:
+        # Distinguish same-name symbols with different assumptions or Dummy indices.
+        compare = cmp_to_key(Basic.compare)
+        p = sorted(range(len(symbols)), key=lambda i: (names[i], compare(symbols[i])))
     q = _std_seq(tuple(p), perm_group)
     return tuple(symbols[i] for i in q)
+
 
 def _replace_symbols(expr: Expr, replace_dict: Dict[Symbol, Symbol]) -> Expr:
     """Replace a SymPy expression with a dictionary of replacements of SYMBOLS.
@@ -95,15 +129,151 @@ def _replace_symbols(expr: Expr, replace_dict: Dict[Symbol, Symbol]) -> Expr:
         return e.func(*new_args)
     return _replace(expr)
 
-def _func_perm(func: Callable, expr: Expr,
-        symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> Expr:
-    if perm_group.is_trivial:
-        return func(expr)
-    new_args = [None] *  perm_group.order()
-    for i, translation in enumerate(CyclicExpr._generate_all_translations(symbols, perm_group)):
-        new_args[i] = _replace_symbols(expr, translation)
-    expr = func(*new_args)
-    return expr
+
+def _support_orbit(group: PermutationGroup, points: Sequence[int]):
+    """Return the ordered images of points and the multiplicity of each image."""
+    if len(points) == 1:
+        orbit = group.orbit(points[0])
+        return ((i,) for i in orbit), group.order() // len(orbit)
+    if group.is_symmetric:
+        return permutations(range(group.degree), len(points)), factorial(group.degree - len(points))
+
+    # Compose one transversal element per level, starting at the deepest
+    # stabilizer. This streams the tuple orbit even when it is very large.
+    levels = list(_stabilizer_transversals(group, points))
+    multiplicity = group.order()
+    for level in levels:
+        multiplicity //= len(level)
+
+    def images():
+        for steps in product(*reversed(levels)):
+            image = points
+            for indices in steps:
+                image = _permute_sequence(indices, image)
+            yield image
+
+    return images(), multiplicity
+
+
+@cacheit
+def _preserves_symbol_assumptions(symbols, group):
+    assumptions = [s.assumptions0 for s in symbols]
+    return all(entry == assumptions[0] for entry in assumptions[1:]) or all(
+        _permute_sequence(assumptions, g._array_form) == assumptions for g in group.generators)
+
+
+@lru_cache(maxsize=128)
+def _translation_to_first(first, symbols, group):
+    """Return the unique translation sending first to symbols[0] in a regular action."""
+    symbols = tuple(symbols)
+    step = group.orbit_rep(symbols.index(first), 0)
+    return dict(zip(symbols, _permute_sequence(symbols, step._array_form)))
+
+
+def _regular_translation(expr: Expr, symbols: Sequence[Symbol], group: PermutationGroup) -> Dict[Symbol, Symbol]:
+    """Look for a single leading variable determining the whole permutation."""
+    if expr.is_Pow and expr.exp.is_Number:
+        expr = expr.base
+    if expr.is_Symbol and expr in symbols:
+        first = expr
+    elif type(expr) in (Add, Mul):
+        # Direct variables precede all other children in the arithmetic key.
+        # This covers both a*(b-c)**2 and (a-b)**2, regardless of args order.
+        direct = [arg for arg in expr.args if arg.is_Symbol and arg in symbols]
+        if len(direct) != 1:
+            return None
+        first = direct[0]
+    else:
+        return None
+    if first == symbols[0]:
+        return {}
+    return _translation_to_first(first, symbols, group)
+
+
+@lru_cache(maxsize=128)
+def _small_group_action(symbols: Sequence[Symbol], group: PermutationGroup):
+    """Share the columns of the action table across different expressions."""
+    symbols = tuple(symbols)
+    rows = list(group.generate(af=True))
+    keys = {s: tuple((0, i) for i in column) for s, column in zip(symbols, zip(*rows))}
+    translations = [{s: symbols[row[i]] for i, s in enumerate(symbols) if row[i] != i}
+                    for row in rows]
+    return keys, translations
+
+
+_compare_key = cmp_to_key(Basic.compare)
+
+
+def _arithmetic_translation(
+    expr: Expr, symbols: Sequence[Symbol], group: PermutationGroup
+) -> Dict[Symbol, Symbol]:
+    """Compare relabelled arithmetic trees without building SymPy expressions.
+
+    Tags order variables, powers, products, sums, integers and fixed leaves.
+    For a fixed tree, starting at any other orbit point just permutes the
+    candidate keys. Equal keys represent the same commutative expression.
+    """
+    # cached result
+    symbol_keys, translations = _small_group_action(symbols, group)
+
+    def keys(e: Expr):
+        # One key per group element. Sort *after* relabelling at each
+        # unordered node, so the result is independent of e.args order.
+        if e.is_Atom:
+            if e in symbol_keys:
+                return symbol_keys[e]
+            if e.is_Integer:
+                return [(4, e.p)] * len(translations)
+        elif type(e) in (Add, Mul, Pow) and e.is_commutative:
+            children = [keys(arg) for arg in e.args]
+            if None in children:
+                return None
+            if e.is_Pow:
+                return [(1, pair) for pair in zip(*children)]
+            tag = 2 if e.is_Mul else 3
+            return [(tag, sorted(args)) for args in zip(*children)]
+        elif not (isinstance(e, CyclicExpr) and e._eval_is_cyclic(symbols, group)):
+            return None
+        return [(5, _compare_key(e))] * len(translations)
+
+    images = keys(expr)
+    if images is None:
+        return None
+    return translations[min(range(len(images)), key=images.__getitem__)]
+
+
+def _relabel(expr: Expr, symbols: Sequence[Symbol], group: PermutationGroup, translation: dict):
+    """Relabel an arithmetic tree, reusing invariant subexpressions."""
+    def relabel(e: Expr):
+        if e.is_Atom:
+            return translation.get(e, e)
+        if isinstance(e, CyclicExpr) and e._eval_is_cyclic(symbols, group):
+            return e
+        if type(e) not in (Add, Mul, Pow) or not e.is_commutative:
+            return None
+        args = []
+        changed = False
+        for arg in e.args:
+            image = relabel(arg)
+            if image is None:
+                return None
+            changed |= image is not arg
+            args.append(image)
+        if not changed:
+            return e
+        # For a bijection preserving assumptions, only the ordering changes.
+        # Add and Mul sort by Basic.compare, keeping a coefficient in front.
+        if e.is_Pow:
+            return Pow(*args, evaluate=False)
+        if args[0].is_Number or args[0] is zoo:
+            args[1:] = sorted(args[1:], key=_compare_key)
+        else:
+            args.sort(key=_compare_key)
+        return e._new_rawargs(*args)
+
+    image = relabel(expr)
+    return image if image is not None else _replace_symbols(expr, translation)
+
 
 def _is_same_dict(d1: dict, d2: dict, simpfunc=signsimp) -> bool:
     if len(d1) != len(d2):
@@ -115,6 +285,7 @@ def _is_same_dict(d1: dict, d2: dict, simpfunc=signsimp) -> bool:
             return False
     return True
 
+
 @cacheit
 def _is_perm_invariant_dict(symbols: Tuple[Symbol, ...], perm_group: PermutationGroup, d: dict) -> bool:
     """
@@ -123,11 +294,12 @@ def _is_perm_invariant_dict(symbols: Tuple[Symbol, ...], perm_group: Permutation
     for perm_dict in CyclicExpr._generate_all_translations(symbols, perm_group, full=False):
         # checking only generators is sufficient
         permed_keys = [_replace_symbols(sympify(s), perm_dict) for s in d.keys()]
-        permed_rules = [_replace_symbols(sympify(d[s]), perm_dict) for s in d.keys()]
-        permed_rules = dict(zip(permed_keys, permed_rules))
+        permed_values = [_replace_symbols(sympify(v), perm_dict) for v in d.values()]
+        permed_rules = dict(zip(permed_keys, permed_values))
         if not _is_same_dict(permed_rules, d):
             return False
     return True
+
 
 def _replace_rule_symbols(rule, translation):
     """Translate rule entries without normalizing their keys with signsimp."""
@@ -137,18 +309,6 @@ def _replace_rule_symbols(rule, translation):
         return entry
 
     return {translate(key): translate(value) for key, value in rule.items()}
-
-def _compare_translation_argwise(expr, translation):
-    """Compute expr.compare(_replace_symbols(expr, translation)) efficiently."""
-    if expr.is_Symbol:
-        return expr.compare(translation.get(expr, expr))
-    if expr.is_Atom:
-        return 0
-    for arg in expr.args:
-        sign = _compare_translation_argwise(arg, translation)
-        if sign != 0:
-            return sign
-    return 0
 
 
 def _project_perm_group(perm_group, inds):
@@ -219,10 +379,7 @@ class CyclicExpr(Expr):
             if expr.is_commutative is not True:
                 raise TypeError("CyclicProduct requires a commutative scalar expression.")
         if perm_group is None:
-            if len(symbols) < 2:
-                perm_group = PermutationGroup(Permutation(size=len(symbols)))
-            else:
-                perm_group = CyclicGroup(len(symbols))
+            perm_group = _default_group(len(symbols))
 
         if evaluate:
             if perm_group.is_trivial:
@@ -232,12 +389,55 @@ class CyclicExpr(Expr):
         return Expr.__new__(cls, expr, sympify(symbols), perm_group)
 
     @classmethod
-    def _canonicalize_expr(cls, expr, symbols, perm_group):
-        expr0 = expr
-        for translation in cls._generate_all_translations(symbols, perm_group, full=True):
-            if _compare_translation_argwise(expr, translation) > 0:
-                expr = _replace_symbols(expr0, translation)
-        return expr
+    @cacheit
+    def _canonicalize_expr(cls, expr: Expr, symbols: Sequence[Symbol], perm_group: PermutationGroup):
+        # A substitution may simplify irreversibly, e.g. Abs(x) for positive x.
+        if not _preserves_symbol_assumptions(symbols, perm_group):
+            return expr
+        if expr.is_commutative:
+            order = perm_group.order()
+            translation = None
+            # A transitive action of degree |G| has trivial point stabilizers.
+            if order == len(symbols) and perm_group.is_transitive():
+                translation = _regular_translation(expr, symbols, perm_group)
+            # Bound both dimensions of the cached action table (up to S4).
+            if translation is None and order <= 24 and len(symbols) <= 24:
+                translation = _arithmetic_translation(expr, symbols, perm_group)
+            if translation is not None:
+                return _relabel(expr, symbols, perm_group, translation) if translation else expr
+        images, _ = cls._iter_images(expr, symbols, perm_group)
+        return min(images, key=_compare_key)
+
+    @classmethod
+    def _iter_images(cls, expr: Expr, symbols: Sequence[Symbol], group: PermutationGroup):
+        """Yield one term per restriction of the action, with a common weight.
+
+        Different restrictions can still give the same expression. The weight
+        counts group elements agreeing on all symbols occurring in the term.
+        """
+        if group.is_trivial:
+            return iter((expr,)), 1
+        symbols = tuple(symbols)
+        # For the usual cyclic action there are at most n terms to visit.
+        if group.order() > len(symbols):
+            # Match _replace_symbols, which also acts on bound symbols.
+            atoms = expr.atoms(Symbol)
+            points = [i for i, s in enumerate(symbols) if s in atoms]
+            if not points:
+                return iter((_replace_symbols(expr, {}),)), group.order()
+            if len(points) > 1 and _preserves_symbol_assumptions(symbols, group):
+                generators = cls._generate_all_translations(symbols, group, full=False)
+                if all(_replace_symbols(expr, t) == expr for t in generators):
+                    return iter((expr,)), group.order()
+            # Fixing n-1 points already determines the entire permutation.
+            if len(points) < len(symbols) - 1:
+                support = _permute_sequence(symbols, points)
+                orbit, multiplicity = _support_orbit(group, points)
+                translations = (dict(zip(support, _permute_sequence(symbols, image))) for image in orbit)
+                return (_replace_symbols(expr, t) for t in translations), multiplicity
+
+        translations = cls._generate_all_translations(symbols, group)
+        return (_replace_symbols(expr, t) for t in translations), 1
 
     @classmethod
     def _eval_simplify_(cls, expr, symbols, perm_group):
@@ -271,14 +471,18 @@ class CyclicExpr(Expr):
             If True, generate all possible translations. If False, generate only the generators.
         """
         symbols = tuple(symbols)
-        for p in (perm_group.elements if full else perm_group.generators):
-            yield dict(zip(symbols, _permute_sequence(symbols, p._array_form)))
+        arrays = perm_group.generate(af=True) if full else (p._array_form for p in perm_group.generators)
+        for indices in arrays:
+            yield dict(zip(symbols, _permute_sequence(symbols, indices)))
 
     def doit(self, **hints):
         """
         Expand the cyclic expression.
         """
-        expr = _func_perm(self.base_func, self.args[0], self.symbols, self.perm_group)
+        images, multiplicity = self._iter_images(*self.args)
+        expr = self.base_func(*images)
+        if multiplicity != 1:
+            expr = multiplicity * expr if self.base_func is Add else expr ** multiplicity
         if hints.get("deep", True):
             return expr.doit(**hints)
         return expr
@@ -390,9 +594,7 @@ class CyclicExpr(Expr):
 
         # Rebuilding expressions after exchanging symbols with different assumptions
         # can change which nodes a rule matches under composition.
-        assumptions = [s.assumptions0 for s in symbols]
-        if any(entry != assumptions[0] for entry in assumptions[1:]) and any(
-                _permute_sequence(assumptions, g._array_form) != assumptions for g in group.generators):
+        if not _preserves_symbol_assumptions(symbols, group):
             return self._xreplace_terms(rule)
 
         def replace_representative(new_symbols):
@@ -409,7 +611,7 @@ class CyclicExpr(Expr):
             if len({rule.get(s, s) for s in possible_symbols}) == len(possible_symbols):
                 return replace_representative(tuple(rule.get(s, s) for s in symbols))
 
-        support = set()
+        support: Set[Symbol] = set()
         for key, value in rule.items():
             support.update(literal_symbols(key), literal_symbols(value))
         fixed_points = [i for i, s in enumerate(symbols) if s in support]
@@ -564,6 +766,7 @@ class CyclicSum(CyclicExpr):
         return expr * perm_group.order()
 
     @staticmethod
+    @cacheit
     def _preserves_symbol_commutativity(symbols, perm_group):
         commutative = [s.is_commutative for s in symbols]
         if all(commutative) or not any(commutative):
@@ -582,8 +785,7 @@ class CyclicSum(CyclicExpr):
         # Changing a factor's commutativity can reorder a product on reconstruction.
         if not cls._preserves_symbol_commutativity(symbols, perm_group):
             return Expr.__new__(cls, expr, symbols, perm_group)
-        expr = cls._canonicalize_expr(expr, symbols, perm_group)
-        if isinstance(expr, Number) or expr.free_symbols.isdisjoint(symbols):
+        if isinstance(expr, Number) or not expr.has(*symbols):
             return cls._eval_degenerate(expr, perm_group)
 
         if isinstance(expr, Mul):
@@ -592,7 +794,7 @@ class CyclicSum(CyclicExpr):
             # symbol_degrees = {}
 
             for arg in expr.args:
-                if arg.is_commutative is True and is_cyclic_expr(arg, symbols, perm_group):
+                if arg.is_commutative is True and _is_cyclic_expr(arg, symbols, perm_group):
                     cyc_args.append(arg)
 
                 # elif isinstance(arg, Symbol) and arg in symbols:
@@ -614,7 +816,7 @@ class CyclicSum(CyclicExpr):
                 obj0 = cls(expr.func(*uncyc_args), symbols, perm_group)
                 obj = Mul(obj0, *cyc_args)
                 return obj
-        return Expr.__new__(cls, expr, symbols, perm_group)
+        return super()._eval_simplify_(expr, symbols, perm_group)
 
     def as_content_primitive(self, radical=False, clear=True):
         c, p = self.args[0].as_content_primitive(radical=radical, clear=clear)
@@ -713,13 +915,13 @@ class CyclicProduct(CyclicExpr):
 
     @classmethod
     def _eval_simplify_(cls, expr, symbols, perm_group: PermutationGroup):
-        if isinstance(expr, Number) or expr.free_symbols.isdisjoint(symbols):
+        if isinstance(expr, Number) or not expr.has(*symbols):
             return cls._eval_degenerate(expr, perm_group)
 
         if isinstance(expr, Mul):
             factors = []
             for arg in expr.args:
-                if is_cyclic_expr(arg, symbols, perm_group):
+                if _is_cyclic_expr(arg, symbols, perm_group):
                     factors.append(cls._eval_degenerate(arg, perm_group))
                 else:
                     factors.append(cls._eval_simplify_(arg, symbols, perm_group))
@@ -1024,16 +1226,9 @@ def _get_rewriting_replacement(symbols: Tuple[Symbol, ...], perm_group: Permutat
                 acting_symbols = tuple(x.args[1])
                 translations = (dict(zip(_permute_sequence(acting_symbols, p._array_form), acting_symbols))
                                 for p in transversals)
-                exprs = [x.args[0].xreplace(t) for t in translations]
-                trans_perm_group = list(x._generate_all_translations(acting_symbols, perm_group))
-                for i, expr in enumerate(exprs):
-                    for t in trans_perm_group:
-                        # find the simplest form up to permutation
-                        expr2 = (expr.xreplace(t))
-                        if expr.compare(expr2) > 0:
-                            expr = expr2
-                    exprs[i] = expr
-                merged_expr = x.base_func(*(expr for expr in exprs)).together()
+                exprs = (x._canonicalize_expr(x.args[0].xreplace(t), x.symbols, perm_group)
+                         for t in translations)
+                merged_expr = x.base_func(*exprs).together()
                 merged_expr = x.func(merged_expr, x.args[1], perm_group)
                 return merged_expr
         return x.doit(deep=False)
