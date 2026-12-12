@@ -1,7 +1,7 @@
 """Vandermonde reduction on equal-variable subspaces of symmetric forms."""
 from collections import Counter
 from functools import lru_cache, partial, reduce
-from itertools import accumulate, chain, combinations, product
+from itertools import chain, combinations, product
 from math import factorial, gcd
 from typing import (
     TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List,
@@ -10,6 +10,7 @@ from typing import (
 from sympy import Add, Mul, ZZ, prod
 from sympy.utilities.iterables import multiset_permutations, partitions
 
+from .majorization import decompose_partitions, split_hook
 from ..utils import structsos_reorder_symmetry
 from ....utils.expressions import SymmetricSum
 from ....utils.expressions.coeff import PartialOrder, PartialOrderElement
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from sympy.polys.domains import Domain
     from sympy.polys.rings import PolyElement, PolyRing
 
+    from .majorization import HookSecondDifferences, HookDecomposition
     from ....utils.expressions import Coeff
 
 
@@ -27,10 +29,7 @@ _Exponents = Tuple[int, ...]
 _T = TypeVar("_T")
 _Variable = TypeVar("_Variable", "PolyElement", "Expr")
 _LiftTerms = List[Tuple["PolyElement", "PolyElement"]]
-# A key (i, j, tail) describes the transfer (i, j) -> (i-1, j+1).
-_HookTransfers = Dict[Tuple[int, int, _Exponents], Any]
 _EdgeWeightKey = Tuple[int, int, int, _Exponents]
-_SchurTerms = List[Tuple[int, int, Any]]
 _Column = Tuple["PolyElement", ...]
 _ColumnTerm = Tuple["PolyElement", "PolyElement"]
 
@@ -218,6 +217,50 @@ def _orbit_terms(orbits: "Coeff") -> Iterator[Tuple[_Exponents, Any]]:
         if powers and powers[-1] == 0:
             powers = powers[:powers.index(0)]
         yield powers, value
+
+
+def _moment_coordinates(orbits: "Coeff") -> Dict[_Exponents, Any]:
+    """Convert orbit averages to products of P_k = sum(x_i**k)/n.
+
+    For the unnormalized sum I over distinct indices, append one index
+    freely, then exclude its collisions with each of the old indices:
+    I(tail, k) = n P_k I(tail) - sum_i I(tail + k e_i).
+    All cached coefficients are integers. No partitions longer than n
+    occur, even if the degree exceeds n.
+
+    For three variables the average of ab over distinct indices is
+    (3*P_1**2 - P_2)/2.
+
+    >>> from sympy import QQ
+    >>> from sympy.abc import a, b, c
+    >>> from triples.utils.expressions import Coeff
+    >>> orbits = Coeff((a*b).as_poly(a, b, c, domain=QQ))
+    >>> _moment_coordinates(orbits) == {(1, 1): QQ(3, 2), (2,): QQ(-1, 2)}
+    True
+    """
+    n = orbits.nvars
+
+    @lru_cache(None)
+    def distinct(parts: _Exponents) -> Dict[_Exponents, int]:
+        if not parts:
+            return {(): 1}
+        tail, k = parts[:-1], parts[-1]
+        result = {key+(k,): n*v for key, v in distinct(tail).items()}
+        for i, power in enumerate(tail):
+            merged = tail[:i] + (power+k,) + tail[i+1:]
+            for key, v in distinct(tuple(sorted(merged, reverse=True))).items():
+                result[key] = result.get(key, 0) - v
+        return result
+
+    counts = [1]
+    result: Dict[_Exponents, Any] = {}
+    for parts, value in _orbit_terms(orbits):
+        while len(counts) <= len(parts):
+            counts.append(counts[-1]*(n+1-len(counts)))
+        scale = value/counts[len(parts)]
+        for key, v in distinct(parts).items():
+            result[key] = result.get(key, orbits.domain.zero) + scale*v
+    return {key: v for key, v in result.items() if v}
 
 
 def _negative_leading_value(orbits: "Coeff") -> bool:
@@ -959,12 +1002,11 @@ def _face_candidates(
     if shape == (n-1, 1) and degree > 2:
         coordinates = _hook_axis_coordinates(orbits, w)
         if coordinates is not None:
-            split = _hook_split(orbits, coordinates)
+            split = split_hook(orbits, coordinates)
             if split is not None:
-                transfers, schur_terms = split
-                if allow_multipliers or not _hook_needs_lifting(schur_terms):
+                if allow_multipliers or not _hook_needs_lifting(split.second_differences):
                     block = _hook_orbits_from_coordinates(orbits, coordinates)
-                    yield _FaceLift(block, partial(_render_hook, orbits, transfers, schur_terms))
+                    yield _FaceLift(block, partial(_render_hook, orbits, split))
 
     if k >= 2 and any(next(iter(w))):
         capacity = max(orbits.rep)[0]
@@ -1027,74 +1069,6 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
     return Add(*proof) if proof is not None else None
 
 
-def _split_nonnegative_sequence(values: Sequence[Any]) -> Optional[Tuple[List[Any], List[Any]]]:
-    """Split each entry `values[i]` into `sum(steps[:i+1]) + gaps[i]`.
-
-    The entries must be totally ordered. Suffix minima maximize each prefix
-    sum of `steps` and minimize every gap. The last gap is zero.
-    Return `None` if any entry is negative.
-
-    >>> _split_nonnegative_sequence([5, 3, 2, 4])
-    ([2, 0, 0, 2], [3, 1, 0, 0])
-    >>> _split_nonnegative_sequence([2, -1]) is None
-    True
-    """
-    if not values:
-        return [], []
-
-    zero = values[0]*0
-    if not all(value >= zero for value in values):
-        return None
-
-    minima = list(values)
-    for i in range(len(minima)-2, -1, -1):
-        minima[i] = min(minima[i], minima[i+1])
-    steps = [minima[0]] + [r-l for l, r in zip(minima, minima[1:])]
-    gaps = [v-m for v, m in zip(values, minima)]
-    return steps, gaps
-
-
-def _hook_split(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[Tuple[_HookTransfers, _SchurTerms]]:
-    """Express a hook combination using nonnegative first and second differences.
-
-    In degree `d` with `n` variables, let `H_s` be the permutation average
-    of a monomial with exponents `(d-s+1, 1, ..., 1)` on `s` slots. Set `D_s = H_s-H_(s+1)`,
-    `C_s = D_s-D_(s+1)` and `L = min(d,n)`. The input lists coefficients in
-    the basis `C_1, ..., C_(L-2), D_(L-1)`. Suffix minima give the cumulative
-    coefficients of `D_s` and minimize the rational coefficients of `C_s`.
-
-    The coordinates `(3, 1, 2)` give `D_1 + D_3 + 2*C_1` in degree four.
-
-    >>> from sympy import QQ
-    >>> from sympy.abc import a, b, c, d
-    >>> from triples.utils.expressions import Coeff
-    >>> coeff = Coeff((a**4).as_poly(a, b, c, d, domain='QQ'))
-    >>> transfers, schur_terms = _hook_split(coeff, [QQ(3), QQ(1), QQ(2)])
-    >>> transfers == {(4, 0, ()): 1, (2, 0, (1, 1)): 1}
-    True
-    >>> schur_terms == [(2, 0, QQ(1, 6))]
-    True
-    """
-    split = _split_nonnegative_sequence([coeff.wrap(value) for value in coordinates])
-    if split is None:
-        return None
-    steps, gaps = split
-    n, d = coeff.nvars, coeff.total_degree()
-    transfers: _HookTransfers = {}
-    schur_terms: _SchurTerms = []
-    for j, (step, curvature) in enumerate(zip(steps, gaps)):
-        if isinstance(step, PartialOrderElement):
-            step = step.arg
-        if isinstance(curvature, PartialOrderElement):
-            curvature = curvature.arg
-        if step:
-            transfers[d-j, 0, (1,)*j] = step
-        if curvature:
-            scale = curvature*(2*factorial(j)*factorial(n-3-j))/factorial(n)
-            schur_terms.append((d-j-2, j, scale))
-    return transfers, schur_terms
-
-
 def _hook_axis_coordinates(orbits: "Coeff", quotient: "PolyElement") -> Optional[List[Any]]:
     """Read coordinates in `C_1, ..., C_(L-2), D_(L-1)` from the axis quotient.
 
@@ -1133,14 +1107,14 @@ def _schur_needs_lifting(m: int, j: int) -> bool:
     return m != 2 and (m != 1 or j == 0)
 
 
-def _hook_needs_lifting(schur_terms: _SchurTerms) -> bool:
+def _hook_needs_lifting(schur_terms: "HookSecondDifferences") -> bool:
     return any(_schur_needs_lifting(m, j) for m, j, _ in schur_terms)
 
 
-def _schur_sum(coeff: "Coeff", schur_terms: _SchurTerms) -> "Expr":
+def _schur_sum(coeff: "Coeff", schur_terms: "HookSecondDifferences") -> "Expr":
     """Certify a positive combination of complement-weighted Schur sums using one variance.
 
-    Each triple `(m, j, scale)` scales a sum over triples of slots `T`. Each
+    Each triple `(m, j, value)` weights an average over triples of slots `T`. Each
     summand is a ternary Schur form of exponent `m` in the three slots of `T`,
     weighted by the elementary symmetric polynomial of degree `j` outside `T`.
     Transfer this weight to the complement of a single marked vertex `a`.
@@ -1181,7 +1155,8 @@ def _schur_sum(coeff: "Coeff", schur_terms: _SchurTerms) -> "Expr":
         if weight:
             table[root] = table.get(root, coeff.ring.zero) + weight.quo_ground(stabilizer)
 
-    for m, j, scale in schur_terms:
+    for m, j, value in schur_terms:
+        scale = value*(2*factorial(j)*factorial(n-3-j))/factorial(n)
         outside = elementary(3, j)
         if not _schur_needs_lifting(m, j):
             if m == 1:
@@ -1209,24 +1184,24 @@ def _schur_sum(coeff: "Coeff", schur_terms: _SchurTerms) -> "Expr":
         add(lifted, (a-b)*(a-c)*(b-c), N*single*divided, 6*factorial(n-3))
 
     def render(table: Dict["PolyElement", "PolyElement"]) -> "Expr":
-        return Add(*(coeff.symmetric_sum(weight.as_expr()*root.as_expr().factor()**2)
+        return Add(*(SymmetricSum(weight.as_expr()*root.as_expr().factor()**2, coeff.gens, evaluate=False)
                      for root, weight in table.items()))
 
     result = render(native)
     if lifted:
-        variance_sum = coeff.symmetric_sum((coeff.gens[0]-coeff.gens[1])**2)
+        variance_sum = SymmetricSum((coeff.gens[0]-coeff.gens[1])**2, coeff.gens, evaluate=False)
         result += 2*factorial(n-2)*render(lifted)/variance_sum
     return result
 
 
-def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_HookTransfers, _SchurTerms]]:
-    """Reduce signed monomial averages to first and second differences of hooks.
+def _hook_differences(orbits: "Coeff", *, moments: bool = False) -> Optional["HookDecomposition"]:
+    """Combine dominance transfers with convexity of the hook sequence.
 
-    In degree `d` let `H_s` be the orbit average with exponents
-    `(d-s+1, 1, ..., 1)` on `s` slots. A negative orbit is bounded above
-    by `H_s`. A positive orbit can be bounded below by `H_min(n,d)` if its
-    largest exponent reaches that of the terminal hook. Both comparisons
-    transfer one exponent unit at a time.
+    In either basis H_s has parts (d-s+1, 1,...,1). A positive nonhook
+    with first part a dominates H_(d-a+1), and H_s dominates every
+    negative nonhook of length s. Direct transfers between comparable
+    nonhooks maximize all the remaining first-difference coefficients.
+    Their prefix sums give the second-difference coordinates.
 
     Examples
     --------
@@ -1234,79 +1209,70 @@ def _hook_differences(orbits: "Coeff") -> Optional[Tuple[_HookTransfers, _SchurT
 
     => s(a)s(a7)-2s(ab)s(a6)+s(abc)s(a5)
 
+    => s(3a5b5-2a4b4c2)
+
+    => s(a6-2a5b+a4bc+a2b2c2-a2b2cd)
+
+    => 5(a4+b4+c4+d4+e4)3-(a3+b3+c3+d3+e3)4
+
+    :: gens = [a,b,c,d], sym = "sym", ineqs = [a,b,c,d]
+
+    => 16(a6+b6+c6+d6)-8(a5+b5+c5+d5)(a+b+c+d)+(a4+b4+c4+d4)(a+b+c+d)2+(2-sqrt(3))(4(a3+b3+c3+d3)2-(a2+b2+c2+d2)3)
+
     :: gens = [a,b,c,d,e,f], sym = "sym", ineqs = [a,b,c,d,e,f]
 
     => 3125(a6+b6+c6+d6+e6+f6-6abcdef)-(a+b+c+d+e+f)6+46656abcdef
     """
-    n, d = orbits.nvars, orbits.total_degree()
-    if d < 3 or sum(orbits.rep.values(), orbits.domain.zero):
-        return None
-    length = min(d, n)
-    terminal = d-length+1
-    zero = orbits.domain.zero
-    hooks = [zero]*(length+1)
-    nonhooks = []
-    for powers, v in _orbit_terms(orbits):
-        s = len(powers)
-        if s == 1 or powers[1] == 1:
-            hooks[s] += v
-        else:
-            negative = not orbits.prove_implicit(v)
-            if not negative and powers[0] < terminal:
-                return None
-            hooks[s if negative else length] += v
-            nonhooks.append((powers, v, negative))
-
-    # The first prefix sum gives D_s coordinates. A second prefix sum
-    # gives the coordinates in C_1,...,C_(L-2),D_(L-1) used on the axis.
-    coordinates = list(accumulate(accumulate(hooks[1:length])))
-    split = _hook_split(orbits, coordinates)
-    if split is None:
-        return None
-    transfers, schur_terms = split
-
-    # Store each transfer by its two exponents and the untouched slots.
-    def transfer(i: int, j: int, tail: _Exponents, weight: Any) -> None:
-        key = (i, j, tail)
-        transfers[key] = transfers.get(key, zero) + weight
-
-    for powers, v, negative in nonhooks:
-        if negative:
-            # Move excess units to the largest slot, recording the reverse transfers.
-            head = powers[0]
-            for j, exponent in enumerate(powers[1:], 1):
-                tail = powers[j+1:] + (1,)*(j-1)
-                for b in range(exponent-1, 0, -1):
-                    head += 1
-                    transfer(head, b, tail, -v)
-        else:
-            slots = list(powers)
-            for j, exponent in enumerate(powers):
-                for a in range(exponent, terminal if j == 0 else 1, -1):
-                    tail = tuple(sorted(slots[:j] + slots[j+1:], reverse=True))
-                    transfer(a, 0, tail, v)
-                    slots[j] -= 1
-                    slots.append(1)
-    return transfers, schur_terms
+    d = orbits.total_degree()
+    if moments:
+        return decompose_partitions(orbits, _moment_coordinates(orbits).items(), d)
+    return decompose_partitions(orbits, _orbit_terms(orbits), min(d, orbits.nvars))
 
 
-def _render_hook(coeff: "Coeff", transfers: _HookTransfers, schur_terms: _SchurTerms) -> "Expr":
-    # Pair opposite orientations of a transfer (i,j) -> (i-1,j+1).
-    # Its difference is half the average of (a-b)^2 times this pair weight.
-    n, ring = coeff.nvars, coeff.ring
-    xs = ring.gens
+def _render_hook(coeff: "Coeff", proof: "HookDecomposition", *, moments: bool = False) -> "Expr":
+    """Pair the two orientations of each exponent transfer.
+
+    With independent draws, equal indices contribute zero to the pair
+    square. A second difference is P_1**j times the average of
+    a**m*(a-P_1)**2. With distinct draws it is a weighted Schur sum.
+    """
+    xs = coeff.gens
+    n = len(xs)
     a, b = xs[:2]
-    pair_weight = coeff.ring.zero
-    for (i, j, tail), v in transfers.items():
-        m = i-j-2
-        quotient = sum((a**l*b**(m-l) for l in range(m+1)), ring.zero)
-        untouched = prod((x**p for x, p in zip(xs[2:], tail)), ring.one)
-        pair_weight += (quotient*(a*b)**j*untouched).mul_ground(v)
-    proof = _schur_sum(coeff, schur_terms) if schur_terms else Add()
-    if pair_weight:
-        proof += coeff.symmetric_sum(
-            (coeff.gens[0]-coeff.gens[1])**2*pair_weight.as_expr())/(2*factorial(n))
-    return proof
+
+    @lru_cache(None)
+    def moment(k: int) -> "Expr":
+        return Add(*(x**k for x in xs))/n
+
+    def weight(parts: _Exponents, value: Any, start: int) -> "Expr":
+        if moments:
+            return coeff.to_sympy(value)*Mul(*(moment(k) for k in parts))
+        return coeff.to_sympy(value)*Mul(*(x**k for x, k in zip(xs[start:], parts)))
+
+    def average(seed: "Expr") -> "Expr":
+        # Avoid enumerating permutations to canonicalize a large sum.
+        return SymmetricSum(seed, xs, evaluate=False)/factorial(n)
+
+    result = Add()
+    if proof.positive:
+        terms = Add(*(weight(key, v, 0) for key, v in proof.positive.items()))
+        result += terms if moments else average(terms)
+    if proof.transfers:
+        pairs = []
+        for (i, j, tail), value in proof.transfers.items():
+            m = i-j-2
+            quotient = Add(*(a**k*b**(m-k) for k in range(m+1)))
+            pairs.append(weight(tail, value, 2)*(a*b)**j*quotient)
+        edges = average((a-b)**2*Add(*pairs))/2
+        result += edges*(n-1)/n if moments else edges
+    if proof.second_differences:
+        if moments:
+            mean = moment(1)
+            terms = Add(*(coeff.to_sympy(v)*a**m*mean**j for m, j, v in proof.second_differences))
+            result += average((a-mean)**2*terms)
+        else:
+            result += _schur_sum(coeff, proof.second_differences)
+    return result
 
 
 class _EdgeWeight(Dict[_EdgeWeightKey, Any]):
@@ -1659,9 +1625,10 @@ def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
 def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     """Match successive equal-variable restrictions of a homogeneous symmetric form.
 
-    First try differences of hook monomial averages, grouped by support size.
-    First differences give weighted pair squares. Second differences that
-    need a multiplier share the same variance sum in the Schur certificate.
+    First try dominance and hook convexity in two bases: monomial
+    averages and products of normalized power sums. Both give weighted
+    pair squares. Second differences give Schur sums in the former
+    basis and squares about the mean in the latter.
 
     Process multiplicities in increasing order of the degree of their column
     Vandermonde square. A block of shape `lambda` vanishes on every shape it
@@ -1708,16 +1675,21 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
         return None
     orbits = _orbit_coeffs(coeff)
     degree = coeff.total_degree()
+    if _nonnegative(coeff, orbits.rep.values()):
+        return coeff.rep.as_expr()
+
     hook = _hook_differences(orbits) if degree > 3 else None
-    if hook is not None:
-        transfers, schur_terms = hook
-        if not _hook_needs_lifting(schur_terms):
-            return _render_hook(orbits, transfers, schur_terms)
+    if hook is not None and not _hook_needs_lifting(hook.second_differences):
+        return _render_hook(orbits, hook)
+    if degree > 3:
+        moments = _hook_differences(orbits, moments=True)
+        if moments is not None:
+            return _render_hook(orbits, moments, moments=True)
 
     # Try original-degree heuristics before lifting the degree
     solution = _sweep(orbits, allow_multipliers=hook is None)
     if solution is None and hook is not None:
-        return _render_hook(orbits, *hook)
+        return _render_hook(orbits, hook)
     if solution is None:
         solution = _mean_contraction(coeff, orbits)
     if solution is None:
