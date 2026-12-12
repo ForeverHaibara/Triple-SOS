@@ -4,11 +4,10 @@ CyclicExpr, CyclicSum and CyclicProduct.
 """
 from importlib import import_module
 from numbers import Number
-from typing import Tuple, Callable
-from typing import Dict, TYPE_CHECKING
+from typing import Tuple, Callable, Dict
 
 import sympy as sp # for hijacking default behaviors of sympy
-from sympy import sympify, S, Mul, Add, Pow, Symbol, Expr
+from sympy import sympify, S, Mul, Add, Pow, Symbol, Expr, Basic
 from sympy.core.cache import cacheit
 from sympy.core.containers import Dict as SympyDict
 from sympy.core.numbers import zoo, nan
@@ -21,10 +20,8 @@ from sympy.printing.precedence import precedence_traditional, PRECEDENCE
 from sympy.simplify import signsimp
 from sympy import __version__ as SYMPY_VERSION
 
-if TYPE_CHECKING:
-    from sympy import Basic
-
 HIJACK_SYMPY = True
+
 
 def _leading_symbol(expr: Expr) -> Symbol:
     if isinstance(expr, Symbol):
@@ -37,6 +34,7 @@ def _leading_symbol(expr: Expr) -> Symbol:
             return result
     return None
 
+
 def is_cyclic_expr(expr: Expr, symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> bool:
     symbols = _std_symbols(symbols, perm_group)
     if expr.free_symbols.isdisjoint(symbols):
@@ -48,6 +46,12 @@ def is_cyclic_expr(expr: Expr, symbols: Tuple[Symbol, ...], perm_group: Permutat
     if isinstance(expr, Pow) and expr.args[1].is_constant():
         return is_cyclic_expr(expr.args[0], symbols, perm_group)
     return False
+
+
+def _permute_sequence(sequence, indices):
+    """Select sequence entries in the given index order."""
+    return [sequence[i] for i in indices]
+
 
 @cacheit
 def _std_seq(p: Tuple, perm_group: PermutationGroup) -> Tuple:
@@ -69,10 +73,7 @@ def _std_seq(p: Tuple, perm_group: PermutationGroup) -> Tuple:
     for i, j in enumerate(p):
         inv_p[j] = i
 
-    def perm(x):
-        # return x(inv_p) # <- this is clear but slower
-        return [inv_p[k] for k in x.array_form]
-    p2 = min(map(perm, perm_group.generate()))
+    p2 = min(_permute_sequence(inv_p, indices) for indices in perm_group.generate(af=True))
     return tuple(p[i] for i in p2)
 
 def _std_symbols(symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> PermutationGroup:
@@ -117,7 +118,7 @@ def _is_same_dict(d1: dict, d2: dict, simpfunc=signsimp) -> bool:
 @cacheit
 def _is_perm_invariant_dict(symbols: Tuple[Symbol, ...], perm_group: PermutationGroup, d: dict) -> bool:
     """
-    Check whether the dictionary is invariant under the permutation group.
+    Check whether a dictionary is invariant up to signsimp, for sign inference.
     """
     for perm_dict in CyclicExpr._generate_all_translations(symbols, perm_group, full=False):
         # checking only generators is sufficient
@@ -127,6 +128,15 @@ def _is_perm_invariant_dict(symbols: Tuple[Symbol, ...], perm_group: Permutation
         if not _is_same_dict(permed_rules, d):
             return False
     return True
+
+def _replace_rule_symbols(rule, translation):
+    """Translate rule entries without normalizing their keys with signsimp."""
+    def translate(entry):
+        if isinstance(entry, Basic):
+            return _replace_symbols(entry, translation)
+        return entry
+
+    return {translate(key): translate(value) for key, value in rule.items()}
 
 def _compare_translation_argwise(expr, translation):
     """Compute expr.compare(_replace_symbols(expr, translation)) efficiently."""
@@ -143,8 +153,7 @@ def _compare_translation_argwise(expr, translation):
 
 def _project_perm_group(perm_group, inds):
     """
-    Project the permutation group (especially stabilizers) to given indices,
-    to reduce the degree of the permutation group.
+    Restrict the permutation group to an invariant subset, in the given order.
 
     Examples
     ========
@@ -156,16 +165,12 @@ def _project_perm_group(perm_group, inds):
         (0 1 2 3),
         (3)(1 2)])
     """
-    projs = []
     mapping = dict(zip(inds, range(len(inds))))
+    projections = []
     for p in perm_group.generators:
-        q = []
-        for i in p.array_form:
-            v = mapping.get(i)
-            if v is not None:
-                q.append(v)
-        projs.append(Permutation(q))
-    return PermutationGroup(projs)
+        images = p._array_form
+        projections.append(Permutation([mapping[images[i]] for i in inds]))
+    return PermutationGroup(projections)
 
 
 class CyclicExpr(Expr):
@@ -193,6 +198,7 @@ class CyclicExpr(Expr):
             symbols, perm_group = args
         else:
             raise ValueError("Invalid arguments.")
+
         symbols = tuple(symbols)
         if not all(isinstance(s, Symbol) for s in symbols):
             raise ValueError("Second argument should contain only SymPy symbols.")
@@ -264,8 +270,9 @@ class CyclicExpr(Expr):
         full : bool
             If True, generate all possible translations. If False, generate only the generators.
         """
+        symbols = tuple(symbols)
         for p in (perm_group.elements if full else perm_group.generators):
-            yield dict(zip(symbols, p(symbols)))
+            yield dict(zip(symbols, _permute_sequence(symbols, p._array_form)))
 
     def doit(self, **hints):
         """
@@ -306,8 +313,10 @@ class CyclicExpr(Expr):
 
     def xreplace(self, *args, **kwargs):
         """
-        Substitutes old for new in an expression after sympifying args. This does not perform self.doit().
-        If the replacement rule is cyclic, then the cyclic expression will be preserved.
+        Replace whole expression nodes in the terms of the group sum or product.
+        A replacement for the cyclic expression itself takes precedence. A rule
+        that is invariant under the group or one of its subgroups can preserve
+        cyclic structure.
 
         Examples
         ========
@@ -333,8 +342,8 @@ class CyclicExpr(Expr):
         CyclicSum(a*u, (a, b, c, u, v, w), PermutationGroup([
             (0 1 2)(3 4 5)]))
 
-        When the replacements are not symbols, yet not cyclic with respect to its permutation group,
-        the expression will be expanded.
+        When only the trivial subgroup preserves the rule, the operation is
+        performed on each term before they are collected.
 
         >>> SymmetricSum(a**2, (a, b, c)).xreplace({a:a*b, b:b*c, c:c*a})
         2*a**2*b**2 + 2*a**2*c**2 + 2*b**2*c**2
@@ -344,112 +353,106 @@ class CyclicExpr(Expr):
         return super().xreplace(*args, **kwargs)
 
     def _xreplace(self, rule):
-        def _fallback_xreplace(self, rule):
-            def astuple(*args):
-                return args
-            args_list = _func_perm(astuple, self.args[0], self.symbols, self.perm_group)
-
-            # apply xreplace on the expanded args
-            args_new = [arg._xreplace(rule) for arg in args_list]
-            if all(arg[1] == False for arg in args_new):
-                # nothing has changed
-                return self, False
-            return self.base_func(*[arg[0] for arg in args_new]), True
-
-        def _xreplace_arg0(self, rule, symbols):
-            arg0, changed = self.args[0]._xreplace(rule)
-            changed = changed or (self.symbols is not symbols)
-            if not changed:
-                return self, False
-            return self.func(arg0, symbols, self.perm_group), changed
-
-        if not isinstance(rule, (dict, SympyDict)):
-            # might be a sympy Transform object
-            return _fallback_xreplace(self, rule)
-
-        def fs(x):
-            if hasattr(x, 'free_symbols'): return x.free_symbols
-            return set()
-
         if self in rule:
             return rule[self], True
-
-        rule_vars = set.union(set(), *(fs(_) for _ in rule.keys()))
-        if len(rule_vars.intersection(self.free_symbols)) == 0:
-            # nothing has changed
+        if not rule:
             return self, False
 
-        if all(signsimp(k) == signsimp(v) for k, v in rule.items()):
-            # identical replacement, e.g. signsimp
-            return _xreplace_arg0(self, rule, self.symbols)
+        group: PermutationGroup
+        expr, symbols, group = self.args
+        if group.is_trivial:
+            result, changed = expr._xreplace(rule)
+            return (self.base_func(result), True) if changed else (self, False)
 
-        symbols = self.symbols
-        self_vars = set(symbols) # symbols is a tuple while self_vars is a set
-        rule_vars = set.union(rule_vars, *(fs(_) for _ in rule.values()))
-        changed_vars = rule_vars.intersection(self_vars)
-        if len(changed_vars) == 0:
-            # no symbol is changed, so we can preserve the cyclic property
-            return _xreplace_arg0(self, rule, symbols)
+        if type(rule) not in (dict, SympyDict):
+            return self._xreplace_terms(rule)
 
-        # Case A. if we are replacing symbols to symbols
-        for var in changed_vars:
-            if not (var in rule and isinstance(rule[var], Symbol)):# and ((rule[var] not in self_vars) or rule[var] is var)):
-                # the replacement is not cyclic with respect to the permutation group
-                break
-        else:
-            # check other rules not intersecting self symbols
-            other_rules = [fs(k) | fs(v) for k, v in rule.items() if k not in changed_vars]
-            if not any(_.intersection(self_vars) for _ in other_rules):
-                new_symbols = tuple(rule.get(s, s) for s in self.symbols)
-                if len(set(new_symbols)) == len(new_symbols):
-                    # distinct new symbols
-                    return _xreplace_arg0(self, rule, new_symbols)
+        def literal_symbols(entry):
+            return entry.atoms(Symbol) if isinstance(entry, Basic) else set()
 
-        # Case B. if we are replacing symbols to f(symbols)...
-        # we check whether the symmetry of the replacement rule agrees with the permutation group
-        if _is_perm_invariant_dict(symbols, self.perm_group, rule):
-            return _xreplace_arg0(self, rule, symbols)
+        term_symbols = expr.atoms(Symbol)
+        points = [i for i, s in enumerate(symbols) if s in term_symbols]
+        if points:
+            term_symbols.update(symbols[i] for i in group.orbit(points, action='union'))
+        rule = {key: value for key, value in rule.items()
+                if literal_symbols(key).issubset(term_symbols)}
+        if not rule:
+            return self, False
+        if any(not isinstance(key, (Basic, Number)) or not isinstance(value, (Expr, Number))
+               for key, value in rule.items()):
+            return self._xreplace_terms(rule)
+        for key, value in rule.items():
+            commutative = value.is_commutative if isinstance(value, Expr) else True
+            if self._requires_commutative and commutative is not True:
+                return self._xreplace_terms(rule)
+            if isinstance(key, Expr) and key.is_commutative != commutative:
+                return self._xreplace_terms(rule)
 
-        if len(changed_vars) >= len(self_vars) - 1:
-            # at most 1 symbol unchanged, so we can't preserve the cyclic property
-            return _fallback_xreplace(self, rule)
-        else:
-            # changed vars should be brocasted by the permutation group
-            changed_inds = [i for i, s in enumerate(symbols) if s in changed_vars]
-            changed_inds = self.perm_group.orbit(changed_inds, action='union')
-            unchanged_inds = tuple(i for i in range(len(symbols)) if i not in changed_inds)
+        # Rebuilding expressions after exchanging symbols with different assumptions
+        # can change which nodes a rule matches under composition.
+        assumptions = [s.assumptions0 for s in symbols]
+        if any(entry != assumptions[0] for entry in assumptions[1:]) and any(
+                _permute_sequence(assumptions, g._array_form) != assumptions for g in group.generators):
+            return self._xreplace_terms(rule)
 
-        # # fall back to the default implementation
-        if len(unchanged_inds) < 2:
-            return _fallback_xreplace(self, rule)
-        else:
-            # partial change, compute the stabilized subgroup
-            # TODO: use traversals
-
-            stab = self.perm_group.pointwise_stabilizer(list(changed_inds))
-            stab_proj = _project_perm_group(stab, unchanged_inds)
-            if stab_proj.is_trivial:
-                return _fallback_xreplace(self, rule)
-
-            # changed_vars = tuple(symbols[i] for i in changed_inds)
-            unchanged_vars = tuple(symbols[i] for i in unchanged_inds)
-
-            new_args = []
-            changed = False
-            stab_perp = self.perm_group.pointwise_stabilizer(list(unchanged_inds))
-            for p in stab_perp.elements:
-                # make every unchanged inds unchanged
-                # i.e. stab_perp.contains(p)
-                trans = dict(zip(symbols, p(symbols)))
-                arg_perm = _replace_symbols(self.args[0], trans)
-                arg_perm, changed2 = arg_perm._xreplace(rule)
-                changed = changed or changed2
-                new_args.append(self.func(arg_perm, unchanged_vars, stab_proj))
-            if not changed: # nothing has changed
+        def replace_representative(new_symbols):
+            """Apply the rule directly to the stored representative."""
+            result, changed = expr._xreplace(rule)
+            if not changed and new_symbols == symbols:
                 return self, False
-            return self.base_func(*new_args), True
+            return self.func(result, new_symbols, group), True
 
-        return _fallback_xreplace(self, rule)
+        # A symbol renaming must be injective on the acting and external symbols.
+        if all(isinstance(key, Symbol) and isinstance(value, Symbol)
+               and key.assumptions0 == value.assumptions0 for key, value in rule.items()):
+            possible_symbols = term_symbols.union(symbols)
+            if len({rule.get(s, s) for s in possible_symbols}) == len(possible_symbols):
+                return replace_representative(tuple(rule.get(s, s) for s in symbols))
+
+        support = set()
+        for key, value in rule.items():
+            support.update(literal_symbols(key), literal_symbols(value))
+        fixed_points = [i for i, s in enumerate(symbols) if s in support]
+        if not fixed_points or all(_replace_rule_symbols(rule, translation) == rule
+                for translation in self._generate_all_translations(symbols, group, full=False)):
+            return replace_representative(symbols)
+
+        return self._xreplace_terms(rule, fixed_points)
+
+    def _xreplace_terms(self, rule, fixed_points=None):
+        """
+        Apply xreplace termwise, using the pointwise stabilizer of fixed_points
+        when the rule is known to commute with that subgroup.
+        """
+        group: PermutationGroup
+        expr, symbols, group = self.args
+        symbols = tuple(symbols)
+        stabilizer = group.pointwise_stabilizer(fixed_points) if fixed_points else None
+        if stabilizer is not None and stabilizer.is_trivial:
+            stabilizer = None
+        if stabilizer is None:
+            permutations = group.generate(af=True)
+        else:
+            # SymPy returns representatives of K*t. Invert them for t**-1*K,
+            # so K acts after the representative and commutes with the replacement.
+            permutations = ((~p)._array_form for p in group.coset_transversal(stabilizer))
+
+        terms = []
+        changed = False
+        for indices in permutations:
+            translation = dict(zip(symbols, _permute_sequence(symbols, indices)))
+            term, matched = _replace_symbols(expr, translation)._xreplace(rule)
+            terms.append(term)
+            changed = changed or matched
+        if not changed:
+            return self, False
+        if stabilizer is not None:
+            fixed = set(fixed_points)
+            remaining = [i for i in range(len(symbols)) if i not in fixed]
+            remaining_symbols = _permute_sequence(symbols, remaining)
+            restricted = _project_perm_group(stabilizer, remaining)
+            terms = [self.func(term, remaining_symbols, restricted, evaluate=False) for term in terms]
+        return self.base_func(*terms), True
 
 
     @property
@@ -565,7 +568,8 @@ class CyclicSum(CyclicExpr):
         commutative = [s.is_commutative for s in symbols]
         if all(commutative) or not any(commutative):
             return True
-        return all(g(commutative) == commutative for g in perm_group.generators)
+        return all(_permute_sequence(commutative, g._array_form) == commutative
+                   for g in perm_group.generators)
 
     def _eval_is_commutative(self):
         expr, symbols, perm_group = self.args
@@ -1017,9 +1021,11 @@ def _get_rewriting_replacement(symbols: Tuple[Symbol, ...], perm_group: Permutat
             elif perm_group.is_subgroup(x.args[2]):
                 # 3. check whether the given permutation group is a subgroup of the expression's permutation group
                 transversals = x.args[2].coset_transversal(perm_group)
-                translations = [dict(zip(p(x.args[1]), (x.args[1]))) for p in transversals]
+                acting_symbols = tuple(x.args[1])
+                translations = (dict(zip(_permute_sequence(acting_symbols, p._array_form), acting_symbols))
+                                for p in transversals)
                 exprs = [x.args[0].xreplace(t) for t in translations]
-                trans_perm_group = [dict(zip(x.args[1], p(x.args[1]))) for p in perm_group.elements]
+                trans_perm_group = list(x._generate_all_translations(acting_symbols, perm_group))
                 for i, expr in enumerate(exprs):
                     for t in trans_perm_group:
                         # find the simplest form up to permutation

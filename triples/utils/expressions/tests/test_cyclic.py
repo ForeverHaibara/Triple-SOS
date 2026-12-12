@@ -1,12 +1,12 @@
 from random import shuffle, seed, randint, choices
 
 import pytest
-from sympy import Integer, Tuple
+from sympy import Abs, Add, Integer, Integral, Tuple
 from sympy.abc import a,b,c,d,x,y,z,w
 from sympy.combinatorics import Permutation, PermutationGroup, DihedralGroup, CyclicGroup, SymmetricGroup
 from sympy.core import Function, Symbol
+from sympy.core.rules import Transform
 from sympy.simplify import signsimp
-from sympy.testing.pytest import slow
 
 from ..cyclic import CyclicProduct, CyclicSum, SymmetricSum, rewrite_symmetry
 
@@ -118,7 +118,6 @@ def test_cyclic_product_as_content_primitive():
         assert content * primitive.doit() == expr.doit()
 
 
-@slow
 def test_cyclic_sum_random_xreplace():
     seed(2024)
     for n in range(6):
@@ -133,7 +132,8 @@ def test_cyclic_sum_random_xreplace():
 
                 subset = set(choices(symbols, k = randint(1, min(n, 4))))
                 subset = {s: 7 + i for i, s in enumerate(subset)}
-                assert _compare_replacement(val, subset), '%s(%s).xreplace(%s)'%(val.func, val.args, subset)
+                assert _compare_replacement(val, subset),\
+                    '%s(%s).xreplace(%s)'%(val.func, val.args, subset)
 
 
 def test_cyclic_sum_xreplace_preserve_structure():
@@ -179,7 +179,22 @@ def test_cyclic_sum_xreplace_partial():
         assert _compare_replacement(val, replacement)
 
 
-def test_cyclic_sum_xreplace_nonsymbol():
+    for operator in (CyclicSum, CyclicProduct):
+        examples = (
+            ((a, b, c, x, y, z), F(a, c, y), {a: 2}, PermutationGroup(
+                Permutation([(0, 1), (2, 3)], size=6),
+                Permutation([(2, 3), (4, 5)], size=6))),
+            ((a, b, c), F(a, b, c), {c: 2}, PermutationGroup(
+                Permutation(0, 1, size=3), Permutation(0, 1, 2))),
+        )
+        for symbols, val, rule, group in examples:
+            cyclic = operator(val, symbols, group, evaluate=False)
+            assert cyclic.xreplace(rule).has(operator)
+            _compare_replacement(cyclic, rule)
+
+
+def test_cyclic_sum_xreplace_misc():
+    # misc xreplace rules
     F = Function('F')
     val = CyclicSum(F(a), (a,b,c), CyclicGroup(3))
     assert _compare_replacement(val, {F(a): y})
@@ -199,6 +214,63 @@ def test_cyclic_sum_xreplace_nonsymbol():
     val = CyclicSum(F(a,b,c,x,y,z), (x,y,z,a,b,c),
             PermutationGroup(Permutation(3,4,5)(0,1,2),Permutation(4,3,size=6),Permutation(0,1,size=6)))
     assert val.xreplace({F(a,b,c): x}) == val
+
+
+    # when the symbol collides with the variable in the expression
+    val = CyclicSum(x*a, (a, b, c), evaluate=False)
+    assert val.xreplace({a: x}).doit() == x**2 + x*b + x*c
+
+    # should preserve the symbol assumptions
+    fresh = Symbol('p', positive=True)
+    val = CyclicSum(Abs(a), (a, b, c), evaluate=False)
+    assert val.xreplace({a: fresh}).doit() == fresh + Abs(b) + Abs(c)
+
+    # noncommutative symbols
+    U = Function('U', commutative=False)
+    val = CyclicSum(a*b, (a, b, c), evaluate=False)
+    rule = {s: U(s) for s in (a, b, c)}
+    assert val.xreplace(rule) == U(a)*U(b) + U(a)*U(c) + U(b)*U(c)
+
+
+    val = CyclicSum(2*a, (a, b, c), evaluate=False)
+    assert val.xreplace({Integer(2): Integer(3)}).doit() == 3*a + 3*b + 3*c
+
+    val = CyclicSum(a-b, (a, b, c), PermutationGroup(Permutation(0, 1, size=3)), evaluate=False)
+    rule = {Add(-b, a, evaluate=False): 0, b-a: 0}
+    assert val.xreplace(rule).doit() == a-b
+    assert val.doit().xreplace(rule) == 0
+
+    val = CyclicSum(Integral(x, (x, 0, 1)), (a, b, c), evaluate=False)
+    result = val.xreplace({x: y}).doit(deep=False)
+    assert result == 3*Integral(y, (y, 0, 1))
+
+
+def test_cyclic_sum_xreplace_stabilizer(monkeypatch):
+    symbols = tuple(Symbol('x%d' % i) for i in range(8))
+    a, b = symbols[:2]
+    group = SymmetricGroup(len(symbols))
+    cyclic = CyclicSum(Function('F')(a, b), symbols, group, evaluate=False)
+    generate = PermutationGroup.generate
+
+    # do not allow .generate() on the S8 group
+    def generate_subgroup(self, *args, **kwargs):
+        assert self is not group
+        return generate(self, *args, **kwargs)
+    monkeypatch.setattr(PermutationGroup, 'generate', generate_subgroup)
+
+    result = cyclic.xreplace({a: 2})
+    residual = result.find(CyclicSum)
+    assert residual
+    assert all(term.perm_group.order() == group.order() // len(symbols) for term in residual)
+    assert a not in result.free_symbols
+
+
+def test_cyclic_sum_xreplace_transform():
+    expr = CyclicSum(2*a, (a, b, c), evaluate=False)
+    rule = Transform(lambda term: x, lambda term: term == expr)
+    assert expr.xreplace(rule) == x
+    rule = Transform(lambda term: Integer(3), lambda term: term == Integer(2))
+    assert expr.xreplace(rule) == 3*a + 3*b + 3*c
 
 
 def test_rewrite_symmetry():
