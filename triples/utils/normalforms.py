@@ -198,7 +198,7 @@ def _smith_normal_decomp(m, domain, shape, full):
     if m[0][0] != 0:
         c = domain.canonical_unit(m[0][0])
         if domain.is_Field:
-            c = 1 / m[0][0]
+            c = domain.one / m[0][0]
         if c != domain.one:
             m[0][0] *= c
             if full:
@@ -212,8 +212,9 @@ def _smith_normal_decomp(m, domain, shape, full):
                 shape=(rows - 1, cols - 1), full=full)
         if full:
             invs, s_small, t_small = ret
-            s2 = [[1] + [0]*(rows-1)] + [[0] + row for row in s_small]
-            t2 = [[1] + [0]*(cols-1)] + [[0] + row for row in t_small]
+            one, zero = domain.one, domain.zero
+            s2 = [[one] + [zero]*(rows-1)] + [[zero] + row for row in s_small]
+            t2 = [[one] + [zero]*(cols-1)] + [[zero] + row for row in t_small]
             s, s2, t, t2 = list(map(to_domain_matrix, [s, s2, t, t2]))
             s = s2 * s
             t = t * t2
