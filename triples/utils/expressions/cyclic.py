@@ -2,12 +2,13 @@
 This module contains the customized classes for cyclic expressions, involving
 CyclicExpr, CyclicSum and CyclicProduct.
 """
+from collections import Counter
 from functools import cmp_to_key, lru_cache
 from importlib import import_module
 from itertools import permutations, product
 from math import factorial
 from numbers import Number
-from typing import Tuple, Callable, Dict, Set, Sequence
+from typing import Tuple, Dict, Optional, Set, Sequence
 
 import sympy as sp # for hijacking default behaviors of sympy
 from sympy import sympify, S, Mul, Add, Pow, Symbol, Expr, Basic
@@ -38,23 +39,59 @@ def _leading_symbol(expr: Expr) -> Symbol:
     return None
 
 
-def is_cyclic_expr(expr: Expr, symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> bool:
-    return _is_cyclic_expr(expr, _std_symbols(symbols, perm_group), perm_group)
+def _validate_action(symbols, perm_group):
+    if not all(isinstance(s, Symbol) for s in symbols):
+        raise ValueError("Second argument should contain only SymPy symbols.")
+    if len(set(symbols)) != len(symbols):
+        raise ValueError("Symbols should be distinct.")
+    if not isinstance(perm_group, PermutationGroup):
+        raise TypeError("Third argument should be a PermutationGroup.")
+    if perm_group.degree != len(symbols):
+        raise ValueError("Permutation group degree must equal the number of symbols.")
 
 
-def _is_cyclic_expr(expr, symbols, perm_group):
-    """Check invariance with symbols already in standard order."""
-    if type(expr) is Symbol:
-        return expr not in symbols
-    if not expr.has(*symbols):
+@cacheit
+def _moved_symbols(symbols, group: PermutationGroup):
+    moved = {i for g in group.generators for i in g.support()}
+    return tuple(symbols[i] for i in sorted(moved))
+
+
+def is_cyclic_expr(expr: Expr, symbols: Sequence[Symbol], perm_group: PermutationGroup) -> bool:
+    """Check whether expr is invariant under the given action.
+
+    False means invariance was not established. After structural checks,
+    compare images under generators without expanding cyclic expressions.
+    """
+    symbols = tuple(symbols)
+    _validate_action(symbols, perm_group)
+    expr = sympify(expr)
+    if _is_cyclic_expr(expr, symbols, perm_group):
         return True
-    if hasattr(expr, '_eval_is_cyclic') and expr._eval_is_cyclic(symbols, perm_group):
-        return True
-    if isinstance(expr, (Add, Mul)):
-        return all(_is_cyclic_expr(arg, symbols, perm_group) for arg in expr.args)
-    if isinstance(expr, Pow) and expr.args[1].is_constant():
-        return _is_cyclic_expr(expr.args[0], symbols, perm_group)
-    return False
+    if not _preserves_symbol_assumptions(symbols, perm_group):
+        return False
+    for translation in CyclicExpr._generate_all_translations(symbols, perm_group, full=False):
+        image = _replace_symbols(expr, translation)
+        if image != expr and signsimp(image - expr) != 0:
+            return False
+    return True
+
+
+def _is_cyclic_expr(expr: Expr, symbols: Sequence[Symbol], perm_group: PermutationGroup) -> bool:
+    """Cheap sufficient conditions used during construction."""
+    moved = _moved_symbols(symbols, perm_group)
+
+    def check(e: Expr):
+        if e.is_Atom:
+            return not e.is_Symbol or e not in moved
+        if isinstance(e, (Add, Mul)):
+            return all(check(arg) for arg in e.args)
+        if isinstance(e, Pow):
+            return check(e.base) and check(e.exp)
+        if hasattr(e, '_eval_is_cyclic') and e._eval_is_cyclic(symbols, perm_group):
+            return True
+        return not e.has(*moved)
+
+    return check(expr)
 
 
 def _permute_sequence(sequence, indices):
@@ -170,7 +207,9 @@ def _translation_to_first(first, symbols, group):
     return dict(zip(symbols, _permute_sequence(symbols, step._array_form)))
 
 
-def _regular_translation(expr: Expr, symbols: Sequence[Symbol], group: PermutationGroup) -> Dict[Symbol, Symbol]:
+def _regular_translation(
+    expr: Expr, symbols: Sequence[Symbol], group: PermutationGroup
+) -> Optional[Dict[Symbol, Symbol]]:
     """Look for a single leading variable determining the whole permutation."""
     if expr.is_Pow and expr.exp.is_Number:
         expr = expr.base
@@ -206,7 +245,7 @@ _compare_key = cmp_to_key(Basic.compare)
 
 def _arithmetic_translation(
     expr: Expr, symbols: Sequence[Symbol], group: PermutationGroup
-) -> Dict[Symbol, Symbol]:
+) -> Optional[Dict[Symbol, Symbol]]:
     """Compare relabelled arithmetic trees without building SymPy expressions.
 
     Tags order variables, powers, products, sums, integers and fixed leaves.
@@ -333,6 +372,26 @@ def _project_perm_group(perm_group, inds):
     return PermutationGroup(projections)
 
 
+@cacheit
+def _group_on_symbols(
+    group: PermutationGroup, symbols: Sequence[Symbol], new_symbols: Sequence[Symbol]
+) -> Optional[PermutationGroup]:
+    """Express the same action in new coordinates, or return None if the sets differ."""
+    if symbols == new_symbols:
+        return group
+    if set(symbols) != set(new_symbols):
+        return None
+    positions = {s: i for i, s in enumerate(symbols)}
+    return _project_perm_group(group, [positions[s] for s in new_symbols])
+
+
+def _coset_representatives(group: PermutationGroup, subgroup: PermutationGroup):
+    """Yield arrays for t**-1 * subgroup, so the subgroup acts last."""
+    # SymPy returns representatives of the right cosets subgroup * t.
+    for t in group.coset_transversal(subgroup):
+        yield (~t)._array_form
+
+
 class CyclicExpr(Expr):
     """
     Represent cyclic sums and products of scalar expressions.
@@ -360,15 +419,9 @@ class CyclicExpr(Expr):
             raise ValueError("Invalid arguments.")
 
         symbols = tuple(symbols)
-        if not all(isinstance(s, Symbol) for s in symbols):
-            raise ValueError("Second argument should contain only SymPy symbols.")
-        if len(set(symbols)) != len(symbols):
-            raise ValueError("Symbols should be distinct.")
-        if perm_group is not None:
-            if not isinstance(perm_group, PermutationGroup):
-                raise TypeError("Third argument should be a PermutationGroup.")
-            if perm_group.degree != len(symbols):
-                raise ValueError("Permutation group degree must equal the number of symbols.")
+        if perm_group is None:
+            perm_group = _default_group(len(symbols))
+        _validate_action(symbols, perm_group)
 
         expr = sympify(expr)
         if not isinstance(expr, Expr):
@@ -378,8 +431,6 @@ class CyclicExpr(Expr):
                 raise TypeError("CyclicProduct requires commutative symbols.")
             if expr.is_commutative is not True:
                 raise TypeError("CyclicProduct requires a commutative scalar expression.")
-        if perm_group is None:
-            perm_group = _default_group(len(symbols))
 
         if evaluate:
             if perm_group.is_trivial:
@@ -453,7 +504,12 @@ class CyclicExpr(Expr):
         return self.args[2]
 
     def _eval_is_cyclic(self, symbols, perm_group):
-        return self.symbols == symbols and self.perm_group == perm_group
+        if not _preserves_symbol_assumptions(symbols, perm_group):
+            return False
+        if self.symbols == symbols and self.perm_group == perm_group:
+            return True
+        group = _group_on_symbols(self.perm_group, self.symbols, symbols)
+        return group is not None and perm_group.is_subgroup(group)
 
     @classmethod
     def _generate_all_translations(cls,
@@ -635,9 +691,7 @@ class CyclicExpr(Expr):
         if stabilizer is None:
             permutations = group.generate(af=True)
         else:
-            # SymPy returns representatives of K*t. Invert them for t**-1*K,
-            # so K acts after the representative and commutes with the replacement.
-            permutations = ((~p)._array_form for p in group.coset_transversal(stabilizer))
+            permutations = _coset_representatives(group, stabilizer)
 
         terms = []
         changed = False
@@ -1181,68 +1235,55 @@ except ImportError:
     pass
 
 
-def _get_rewriting_replacement(symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> Callable[[Expr], Expr]:
+def _rewrite_subgroup(
+    x: CyclicExpr,
+    symbols: Sequence[Symbol],
+    group: PermutationGroup,
+    subgroup: PermutationGroup
+) -> Expr:
+    """Split a group sum or product into aggregates over a subgroup."""
+    body = x.args[0]
+    index = group.order() // subgroup.order()
+    if index > len(symbols):
+        if is_cyclic_expr(body, symbols, group):
+            term = x.func(body, symbols, subgroup)
+            return index * term if isinstance(x, CyclicSum) else term**index
+        # The orbit of k ordered points has at most n*(n-1)*...*(n-k+1)
+        # elements. For sparse terms this can be much smaller than the index.
+        support = body.atoms(Symbol).intersection(symbols)
+        bound = 1
+        for i in range(len(support)):
+            bound *= len(symbols) - i
+            if bound >= index:
+                break
+        if bound < index:
+            images, weight = x._iter_images(body, symbols, group)
+            counts = Counter(x.func(image, symbols, subgroup) for image in images)
+            terms = []
+            for term, count in counts.items():
+                # Aggregating each G-image over H counts each group element |H| times.
+                times, remainder = divmod(count * weight, subgroup.order())
+                if remainder:
+                    # Structural equality need not recognize an entire H-orbit.
+                    return x.doit(deep=False)
+                terms.append(times * term if isinstance(x, CyclicSum) else term**times)
+            return x.base_func(*terms)
+
+    terms = []
+    for indices in _coset_representatives(group, subgroup):
+        translation = dict(zip(symbols, _permute_sequence(symbols, indices)))
+        image = _replace_symbols(body, translation)
+        terms.append(x.func(image, symbols, subgroup))
+    return x.base_func(*terms)
+
+
+def rewrite_symmetry(expr: Expr, symbols: Sequence[Symbol], perm_group: PermutationGroup) -> Expr:
     """
-    Get a replacement function to convert all cyclic expressions to the default cyclic group.
-    The replacement function can be used as sympy.Expr.replace(lambda x: isinstance(x, CyclicExpr), replacement))
-    This is an internal function. Use `rewrite_symmetry` instead.
-    """
-    # if perm_group.is_trivial:
-    #     return lambda x: x.doit()
-    def replacement(x: Expr) -> Expr:
-        if not x.has(CyclicExpr):
-            return x
-        if not isinstance(x, CyclicExpr):
-            # we do not need to call recursion because sympy.Expr.replace will do it
-            return x # .func(*[replacement(_) for _ in x.args])
-        if x.args[1] == symbols:
-            # if x.is_cyclic_group:
-            #     return x
-            # elif x.is_symmetric_group:
-            #     a, b, c = symbols
-            #     v = (signsimp(x.args[0]) + signsimp(x.args[0].xreplace({a:b,b:a}))).together()
-            #     v = replacement(v)
-            #     return x.func(v, x.args[1], perm_group)
+    Rewrite cyclic sums and products using the requested action.
 
-            if x.args[2] == perm_group:
-                # 1. if the expression is already with respect to the default cyclic group
-                return x
-            elif x.args[2].is_subgroup(perm_group):
-                # 2. check whether the expression is symmetric with respect to the given permutation group
-                # e.g. CyclicSum(a*(b-c)**2, (a,b,c), CyclicGroup(3)) is also symmetric with respect to SymmetricGroup(3)
-                expr = x.doit(deep=False)
-                expr2 = x.func(x.args[0], x.args[1], perm_group).doit(deep=False)
-                mul = perm_group.order() // x.args[2].order()
-                if isinstance(x, CyclicSum):
-                    if signsimp(mul * expr - expr2) == 0:
-                        # we only check signsimp rather than mul * expr == expr2
-                        return x.func(x.args[0], x.args[1], perm_group) / mul
-                # elif isinstance(x, CyclicProduct):
-                #     if signsimp(expr**mul - expr2) == 0:
-                #         return x.func(x.args[0], x.args[1], perm_group) ** (1/mul)
-            elif perm_group.is_subgroup(x.args[2]):
-                # 3. check whether the given permutation group is a subgroup of the expression's permutation group
-                transversals = x.args[2].coset_transversal(perm_group)
-                acting_symbols = tuple(x.args[1])
-                translations = (dict(zip(_permute_sequence(acting_symbols, p._array_form), acting_symbols))
-                                for p in transversals)
-                exprs = (x._canonicalize_expr(x.args[0].xreplace(t), x.symbols, perm_group)
-                         for t in translations)
-                merged_expr = x.base_func(*exprs).together()
-                merged_expr = x.func(merged_expr, x.args[1], perm_group)
-                return merged_expr
-        return x.doit(deep=False)
-    return replacement
-
-
-def rewrite_symmetry(expr: Expr, symbols: Tuple[Symbol, ...], perm_group: PermutationGroup) -> Expr:
-    """
-    Rewrite the expression heuristically with respect to the given permutation group.
-    After rewriting, it is expected all cyclic expressions are expanded or in the given permutation group.
-    This avoids the ambiguity of the cyclic expressions.
-
-    The process is done inplace and is not reversible. For reversible transformation,
-    call `rewrite_symmetry` on the solution expression directly or make a copy of the solution.
+    Return a new expression. Operations that cannot be represented with the
+    requested group are expanded. Only sums can be lifted to a larger group,
+    after verifying invariance under its generators.
 
     Parameters
     ----------
@@ -1264,10 +1305,10 @@ def rewrite_symmetry(expr: Expr, symbols: Tuple[Symbol, ...], perm_group: Permut
     >>> expr = CyclicSum((a*c-b*d)**2, (a,b,c,d), DihedralGroup(4)) + CyclicProduct((a-b)**2, (a,b,c,d), SymmetricGroup(4))
     >>> rewritten = rewrite_symmetry(expr, (a,b,c,d), CyclicGroup(4))
     >>> rewritten
-    (CyclicProduct((a - b)**4, (a, b, c, d), PermutationGroup([
-        (0 1 2 3)])))*(CyclicProduct((a - c)**4, (a, b, c, d), PermutationGroup([
-        (0 1 2 3)])))*(CyclicProduct((a - d)**4, (a, b, c, d), PermutationGroup([
-        (0 1 2 3)]))) + 2*(CyclicSum((a*c - b*d)**2, (a, b, c, d), PermutationGroup([
+    (CyclicProduct((a - b)**2, (a, b, c, d), PermutationGroup([
+        (0 1 2 3)])))**2*(CyclicProduct((a - c)**2, (a, b, c, d), PermutationGroup([
+        (0 1 2 3)])))**2*(CyclicProduct((a - d)**2, (a, b, c, d), PermutationGroup([
+        (0 1 2 3)])))**2 + 2*(CyclicSum((a*c - b*d)**2, (a, b, c, d), PermutationGroup([
         (0 1 2 3)])))
     >>> rewritten.find(PermutationGroup)
     {PermutationGroup([
@@ -1275,7 +1316,39 @@ def rewrite_symmetry(expr: Expr, symbols: Tuple[Symbol, ...], perm_group: Permut
 
     >>> CyclicExpr.PRINT_FULL = False
     """
-    return expr.replace(lambda x: isinstance(x, CyclicExpr), _get_rewriting_replacement(symbols, perm_group))
+    symbols = tuple(symbols)
+    _validate_action(symbols, perm_group)
+    symbols = _std_symbols(symbols, perm_group)
+
+    def rewrite(x: CyclicExpr):
+        if perm_group.is_trivial:
+            return x.doit(deep=False)
+        if x.symbols == symbols and x.perm_group.args == perm_group.args:
+            return x
+        group = _group_on_symbols(x.perm_group, x.symbols, symbols)
+        body = x.args[0]
+        if group is not None and group.is_subgroup(perm_group):
+            if group.order() == perm_group.order():
+                return x.func(body, symbols, perm_group)
+            value = x.doit(deep=False)
+            # Taking a root of a group product would lose sign or branch information.
+            if isinstance(x, CyclicSum) and _preserves_symbol_assumptions(symbols, perm_group):
+                if is_cyclic_expr(value, symbols, perm_group):
+                    index = perm_group.order() // group.order()
+                    return x.func(body, symbols, perm_group) / index
+            return value
+
+        # A permutation outside the target group can move an inner cyclic
+        # expression to a different action. Expand such inner operations first.
+        if body.has(CyclicExpr):
+            body = body.replace(lambda e: isinstance(e, CyclicExpr), lambda e: e.doit(deep=False))
+            x = x.func(body, x.symbols, x.perm_group, evaluate=False)
+        if group is not None and perm_group.is_subgroup(group) \
+                and _preserves_symbol_assumptions(symbols, group):
+            return _rewrite_subgroup(x, symbols, group, perm_group)
+        return x.doit(deep=False)
+
+    return expr.replace(lambda x: isinstance(x, CyclicExpr), rewrite)
 
 
 # for import purposes

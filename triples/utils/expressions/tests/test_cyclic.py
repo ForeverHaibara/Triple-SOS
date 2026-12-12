@@ -10,7 +10,9 @@ from sympy.core import Function, Symbol
 from sympy.core.rules import Transform
 from sympy.simplify import signsimp
 
-from ..cyclic import CyclicProduct, CyclicSum, SymmetricSum, _std_symbols, rewrite_symmetry
+from ..cyclic import (
+    CyclicExpr, CyclicProduct, CyclicSum, SymmetricSum, _std_symbols, is_cyclic_expr, rewrite_symmetry,
+)
 
 
 def _get_random_perm_group(degree, perm_count):
@@ -96,9 +98,11 @@ def test_cyclic_expr_doit():
 
     assert CyclicSum(a**3*b**2*c, (x,y,z,w), DihedralGroup(4)) == 8*a**3*b**2*c
 
-    val1 = CyclicSum(a**2*b, (c,a,b), PermutationGroup(Permutation([1,0,2]))).doit()
+    swap = PermutationGroup(Permutation([1,0,2]))
+    val1 = CyclicSum(a**2*b, (c,a,b), swap)
     val2 = a**2*b + b*c**2
-    assert val1.doit() == val2
+    assert val1 == b*CyclicSum(a**2, (c,a,b), swap)
+    assert val1.doit().expand() == val2
 
     val1 = CyclicSum(d**3*a**2*c, (d,c,a,b), DihedralGroup(4))
     val2 = a**3*b*d**2 + a**3*c*d**2 + a**2*b*d**3 + a**2*c*d**3\
@@ -353,6 +357,35 @@ def test_cyclic_sum_xreplace_transform():
     assert expr.xreplace(rule) == 3*a + 3*b + 3*c
 
 
+def test_is_cyclic_expr():
+    symbols = (a, b, c)
+    cyclic = CyclicGroup(3)
+    swap = PermutationGroup(Permutation(0, 1, size=3))
+    assert is_cyclic_expr(a+b+c, list(symbols), cyclic)
+    assert is_cyclic_expr((a+b+c)**(a*b*c), symbols, cyclic)
+    assert not is_cyclic_expr((a+b+c)**a, symbols, cyclic)
+    assert is_cyclic_expr(c, symbols, swap)
+    assert is_cyclic_expr(a, (c, b, a), swap)
+    assert not is_cyclic_expr(a, symbols, swap)
+    assert is_cyclic_expr(SymmetricSum(a*b, symbols), Tuple(c, a, b), cyclic)
+
+    term = CyclicSum(a**2*b, symbols, swap)
+    assert is_cyclic_expr(term, (b, a, c), swap)
+    assert not is_cyclic_expr(term, (a, c, b), swap)
+    assert not is_cyclic_expr(term, symbols, cyclic)
+    assert is_cyclic_expr(CyclicSum(a*(b-c)**2).doit(), symbols, SymmetricGroup(3))
+    assert not is_cyclic_expr(CyclicSum(a*b**2).doit(), symbols, SymmetricGroup(3))
+    positive = Symbol('p', positive=True)
+    assert not is_cyclic_expr(Abs(x), (positive, x), CyclicGroup(2))
+
+    with pytest.raises(ValueError, match='degree'):
+        is_cyclic_expr(term, (a, b), CyclicGroup(3))
+    with pytest.raises(ValueError, match='distinct'):
+        is_cyclic_expr(term, (a, a), CyclicGroup(2))
+    with pytest.raises(TypeError, match='PermutationGroup'):
+        is_cyclic_expr(term, (a, b), Permutation(0, 1))
+
+
 def test_rewrite_symmetry():
     val = SymmetricSum(a*(b**2+c), (a,b,c))
 
@@ -370,3 +403,79 @@ def test_rewrite_symmetry():
     for p1 in p0.args:
         val2 = rewrite_symmetry(val, (a,b,c,x,y,z), PermutationGroup(p1))
         assert (val - val2).doit().expand() == 0
+
+
+@pytest.mark.parametrize('operator', (CyclicSum, CyclicProduct))
+def test_rewrite_symmetry_subgroup(operator):
+    symbols = (a, b, c)
+    swap = PermutationGroup(Permutation(0, 1, size=3))
+    group = PermutationGroup(Permutation(0, 1, 2), Permutation(0, 1, size=3))
+    F = Function('F')
+    term = F(a, b, c)
+    value = operator(term, symbols, group)
+    # A non-normal subgroup distinguishes the two coset directions.
+    for coords in (symbols, [c, a, b], Tuple(a, c, b)):
+        result = rewrite_symmetry(value, coords, swap)
+        assert result.doit() == value.doit()
+        assert len(result.find(operator)) == 3
+        assert all(t.perm_group == swap and t.symbols == _std_symbols(tuple(coords), swap)
+                   for t in result.find(operator))
+
+    # Same abstract group and same generators, acting on a different pair.
+    value = operator(term, symbols, swap)
+    assert rewrite_symmetry(value, [a, c, b], swap) == value.doit()
+    other = PermutationGroup(Permutation(1, 2, size=3))
+    assert rewrite_symmetry(value, [c, a, b], other) == operator(term, (c, a, b), other)
+    inverse = PermutationGroup(Permutation(0, 2, 1))
+    assert rewrite_symmetry(operator(term), symbols, inverse) == operator(term, symbols, inverse)
+
+    positive = Symbol('p', positive=True)
+    coords = (x, y, positive)
+    value = operator(Abs(x), coords, group)
+    assert rewrite_symmetry(value, coords, swap) == value.doit()
+
+
+def test_rewrite_symmetry_supergroup():
+    symbols = (a, b, c)
+    group = SymmetricGroup(3)
+    term = a*(b-c)**2
+    result = rewrite_symmetry(CyclicSum(term), symbols, group)
+    assert result == SymmetricSum(term, symbols)/2
+    assert (result.doit() - CyclicSum(term).doit()).expand() == 0
+    for expr in (CyclicSum(a*b**2), CyclicProduct(a-b)):
+        assert rewrite_symmetry(expr, symbols, group) == expr.doit()
+
+    swap = PermutationGroup(Permutation(0, 1, size=3))
+    nested = SymmetricSum((CyclicSum(a, symbols, swap)+c)**2, symbols)
+    result = rewrite_symmetry(nested, symbols, swap)
+    assert (result.doit() - nested.doit()).expand() == 0
+    assert all(t.perm_group == swap and t.symbols == symbols for t in result.find(CyclicExpr))
+
+
+def test_rewrite_symmetry_large_group(monkeypatch):
+    symbols = tuple(Symbol('x%d' % i) for i in range(9))
+    group, cyclic = SymmetricGroup(9), CyclicGroup(9)
+    generate = PermutationGroup.generate
+
+    def generate_subgroup(self, *args, **kwargs):
+        assert self != group
+        return generate(self, *args, **kwargs)
+
+    def no_transversal(*args):
+        pytest.fail('A sparse term does not need all cosets')
+
+    monkeypatch.setattr(PermutationGroup, 'generate', generate_subgroup)
+    monkeypatch.setattr(PermutationGroup, 'coset_transversal', no_transversal)
+    index = group.order() // cyclic.order()
+    F = Function('F')
+    for operator in (CyclicSum, CyclicProduct):
+        source = operator(symbols[-1], symbols, group)
+        target = operator(symbols[0], symbols, cyclic)
+        result = rewrite_symmetry(source, symbols, cyclic)
+        assert result == (index * target if operator is CyclicSum else target**index)
+        source = operator(F(*symbols[:2]), symbols, group)
+        result = rewrite_symmetry(source, symbols, cyclic)
+        assert len(result.find(operator)) == len(symbols)-1
+        assert result.doit() == source.doit()
+    source = CyclicSum(symbols[0], symbols, cyclic)
+    assert rewrite_symmetry(source, symbols, group) == SymmetricSum(symbols[0], symbols)/index
