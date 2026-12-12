@@ -55,6 +55,19 @@ def _structural_sos_4vars_symmetric(
     """
     Internal function to solve a 4-var homogeneous symmetric polynomial using structural SOS.
     It does not check the homogeneous / cyclic property of the polynomial to save time.
+
+    Parameters
+    ----------
+    coeff : Union["Poly", Coeff, Dict]
+        The polynomial to solve.
+    real : int, optional
+        If 2, it demands only solutions with variables in R.
+        If 1, it demands solutions with variables in R in prior.
+        If 0, it demands solutions with variables in R+.
+
+        The parameter `real` is only a heuristic rather
+        than a strict enforcement. The main entry will
+        validate the final solution.
     """
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
@@ -186,12 +199,12 @@ def _structural_sos_4vars_dihedral(
 
 
 def structural_sos_4vars(
-    problem: "InequalityProblem"
+    problem: "InequalityProblem[Poly]"
 ) -> Optional["Expr"]:
     """
     Main function of structural SOS for 4-var homogeneous polynomials.
     """
-    poly: "Poly" = problem.expr
+    poly = problem.expr
 
     if len(poly.gens) != 4: # should not happen
         raise ValueError("structural_sos_4vars only supports 4-var polynomials.")

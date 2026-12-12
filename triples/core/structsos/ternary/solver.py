@@ -117,6 +117,10 @@ def _structural_sos_3vars_cyclic(
         If 2, it demands only solutions with variables in R.
         If 1, it demands solutions with variables in R in prior.
         If 0, it demands solutions with variables in R+.
+
+        The parameter `real` is only a heuristic rather
+        than a strict enforcement. The main entry will
+        validate the final solution.
     """
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
@@ -156,6 +160,10 @@ def _structural_sos_3vars_acyclic(
         If 2, it demands only solutions with variables in R.
         If 1, it demands solutions with variables in R in prior.
         If 0, it demands solutions with variables in R+.
+
+        The parameter `real` is only a heuristic rather
+        than a strict enforcement. The main entry will
+        validate the final solution.
     """
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
@@ -178,12 +186,12 @@ def _structural_sos_3vars_acyclic(
 
 
 def structural_sos_3vars(
-    problem: "InequalityProblem"
+    problem: "InequalityProblem[Poly]"
 ) -> Optional["Expr"]:
     """
     Main function of structural SOS for 3-var homogeneous polynomials.
     """
-    poly: "Poly" = problem.expr
+    poly = problem.expr
     gens = problem.gens
     ineq_constraints = problem.ineq_constraints
     eq_constraints = problem.eq_constraints

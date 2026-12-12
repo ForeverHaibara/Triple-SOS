@@ -18,6 +18,21 @@ if TYPE_CHECKING:
 
 
 class StructuralSOSSolver(ProofNode):
+    """
+    A rule-based expert system to solve polynomial inequalities in specific structures.
+    Most algorithms run in O(1) or linear time.
+
+    ### Domains
+
+    Currently, all inputs to `StructuralSOS` are homogenized. The domains
+    are always reformulated to be non-symbolic unless there is a bad input.
+    Some internal solvers also use `Coeff` to cast the domain to a field.
+    Hence the considered domains are `QQ`/`AlgebraicField`/`RR`. There is a finite
+    support for `RR` due to numerical instability.
+
+    Still, a few subsolvers are designed to be compatible with symbolic domains
+    (`PolynomialRing`/`FractionField`) in the future.
+    """
     def explore(self, configs):
         if self.state == 0:
             problem, _homogenizer = self.problem.homogenize()
