@@ -1,7 +1,7 @@
 from random import shuffle, seed, randint, choices
 
 import pytest
-from sympy import Abs, Add, Dummy, Integer, Integral, Mul, Tuple
+from sympy import Abs, Add, Dummy, Integer, Integral, Mul, Tuple, latex
 from sympy.abc import a,b,c,d,x,y,z,w
 from sympy.combinatorics import (
     AlternatingGroup, CyclicGroup, DihedralGroup, Permutation, PermutationGroup, SymmetricGroup,
@@ -193,13 +193,33 @@ def test_cyclic_expr_is_commutative():
         CyclicProduct(a, (a, b, u))
 
 
-def test_cyclic_product_as_content_primitive():
+@pytest.mark.parametrize('operator', (CyclicSum, CyclicProduct))
+def test_cyclic_expr_as_content_primitive(operator):
     symbols = (a, b, c)
     for group in (SymmetricGroup(3), PermutationGroup(Permutation(0, 1, size=3))):
-        expr = CyclicProduct(2*d*a, symbols, group, evaluate=False)
+        expr = operator(2*d*a, symbols, group, evaluate=False)
         content, primitive = expr.as_content_primitive()
-        assert content == 2**group.order()
-        assert content * primitive.doit() == expr.doit()
+        assert content == (2 if operator is CyclicSum else 2**group.order())
+        assert primitive == operator(d*a, symbols, group)
+        assert (content * primitive.doit()).expand() == expr.doit().expand()
+
+
+@pytest.mark.parametrize('operator, prefix, command', [
+    (CyclicSum, 'Σ', r'\sum'),
+    (CyclicProduct, '∏', r'\prod'),
+])
+def test_cyclic_expr_printing(operator, prefix, command, monkeypatch):
+    symbols = (a, b, c)
+    expr = operator(a-b, symbols, evaluate=False)
+    assert str(expr) == prefix + '(a - b)'
+    assert latex(expr) == command + r'_{\mathrm{cyc}} \left(a - b\right)'
+    symmetric = operator(a, symbols, SymmetricGroup(3), evaluate=False)
+    assert latex(symmetric) == command + r'_{\mathrm{sym}} a'
+    monkeypatch.setattr(CyclicExpr, 'PRINT_WITH_PARENS', False)
+    assert str(symmetric) == prefix + 'a'
+    assert str(expr) == prefix + '(a - b)'
+    monkeypatch.setattr(CyclicExpr, 'PRINT_FULL', True)
+    assert str(expr).startswith(operator.__name__ + '(a - b, (a, b, c), ')
 
 
 def test_cyclic_sum_random_xreplace():
