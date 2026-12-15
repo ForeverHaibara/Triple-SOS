@@ -9,6 +9,7 @@ from sympy.polys.polyerrors import CoercionFailed
 from sympy.utilities import subsets
 
 from .utils import structsos_handle_uncentered
+from ..bivariate import pair_coordinates
 from ..univariate import prove_univariate
 from ..utils import structsos_reorder_symmetry
 from ....utils.monomials import (
@@ -844,17 +845,9 @@ def structsos_ternary_dense_partial_symmetric(coeff: 'Coeff', real=1):
 
 
 def _ternary_dense_partial_symmetric_pair_squares(coeff: 'Coeff') -> Optional['Expr']:
-    """At each power of c, lift the binary form in a, b into pair squares.
-
-    Use the basis `(a-b)**2, a*b`, with an extra factor `a+b` in odd
-    degree. Evaluate at a=b and divide by `(a-b)**2` to read each layer.
-    For a quadratic in the two basis variables, also try completing its square.
-    """
+    """Certify each bivariate coefficient of c using (a-b)**2 and a*b."""
     a, b, c = coeff.gens
     domain = coeff.domain
-    ring = domain.poly_ring(a, b).ring
-    u, v = ring.gens
-    divisor = (u-v)**2
     difference, pair_product = (a-b)**2, a*b
     blocks: Dict[int, Dict[Tuple[int, ...], Any]] = {}
     for (i, j, k), value in coeff.rep.items():
@@ -863,19 +856,14 @@ def _ternary_dense_partial_symmetric_pair_squares(coeff: 'Coeff') -> Optional['E
     terms = []
     degree = coeff.total_degree()
     for power, block in blocks.items():
-        binary = ring.from_dict(block)
-        half, odd = divmod(degree-power, 2)
-        values = []
-        for k in range(half, -1, -1):
-            diagonal = sum(binary.values(), domain.zero)/(1+odd)
-            values.append(diagonal)
-            if k:
-                center = ring.term_new((k, k), diagonal)
-                if odd:
-                    center *= u+v
-                binary, rem = (binary-center).div(divisor)
-                if rem:
-                    return None
+        if any(block.get((j, i)) != v for (i, j), v in block.items()):
+            return None
+        m = degree-power
+        half, odd = divmod(m, 2)
+        row = [block.get((m-j, j), domain.zero) for j in range(half+1)]
+        if not odd:
+            row[-1] = row[-1]/2
+        values = pair_coordinates(row, bool(odd))
 
         factor = c**power*(a+b)**odd
         proofs = [coeff.prove(x) for x in values]

@@ -7,21 +7,24 @@ from typing import (
     TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List,
     Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
 )
-from sympy import Add, Mul, ZZ, prod
-from sympy.utilities.iterables import multiset_permutations, partitions
+from sympy import Add, Mul, prod
+from sympy.utilities.iterables import multiset_permutations
 
-from .majorization import decompose_partitions, split_hook
+from .majorization import split_hook
+from .symmetric import MomentBasis, MonomialBasis
+from .symmetric.coordinates import (
+    elementary as _elementary, mean_power_counts, orbit_coeffs as _orbit_coeffs, orbit_terms,
+)
+from ..bivariate import pair_column
 from ..utils import structsos_reorder_symmetry
 from ....utils.expressions import SymmetricSum
 from ....utils.expressions.coeff import PartialOrder, PartialOrderElement
-from ....utils.monomials import generate_partitions
 
 if TYPE_CHECKING:
     from sympy import Expr
     from sympy.polys.domains import Domain
-    from sympy.polys.rings import PolyElement, PolyRing
+    from sympy.polys.rings import PolyElement
 
-    from .majorization import HookSecondDifferences, HookDecomposition
     from ....utils.expressions import Coeff
 
 
@@ -103,30 +106,6 @@ def _vandermonde(xs: Sequence[_Variable], shape: Optional[Sequence[int]] = None)
     return prod((a - b for column in columns for a, b in combinations(column, 2)), xs[0]**0)
 
 
-def _elementary(ring: "PolyRing", monomials: Sequence["PolyElement"], degree: int) -> "PolyElement":
-    """Build the elementary symmetric polynomial of the given unit monomials.
-
-    >>> from sympy.polys.rings import ring
-    >>> R, a, b, c, d = ring("a,b,c,d", "QQ")
-    >>> _elementary(R, (a, c, d), 2)
-    a*c + a*d + c*d
-    >>> _elementary(R, (a*b, c*d), 2)
-    a*b*c*d
-    >>> _elementary(R, (), 0) == R.one and _elementary(R, (), 1) == R.zero
-    True
-    """
-    if not 0 <= degree <= len(monomials):
-        return ring.zero
-    if degree == 0:
-        return ring.one
-    one = ring.domain.one
-    terms: Dict[_Exponents, Any] = {}
-    for subset in combinations((next(iter(monomial)) for monomial in monomials), degree):
-        powers = reduce(ring.monomial_mul, subset)
-        terms[powers] = terms.get(powers, ring.domain.zero) + one
-    return ring.from_dict(terms)
-
-
 def _nonnegative(coeff: "Coeff", values: Iterable[Any]) -> bool:
     return all(coeff.prove_implicit(v) for v in values)
 
@@ -195,74 +174,6 @@ def _collision_shapes(n: int, degree: int) -> List[Tuple[int, ...]]:
     return [p for _, p in shapes]
 
 
-def _orbit_coeffs(coeff: "Coeff") -> "Coeff":
-    """Store each permutation average's coefficient under its sorted exponents.
-
-    The exponent tuples keep one slot per generator. The resulting `Coeff`
-    records a coefficient vector in the orbit basis. Use `_orbit_trace` to
-    recover its polynomial value on a face.
-    """
-    result = coeff.ring.zero
-    zero = coeff.domain.zero
-    for powers, value in coeff.items():
-        key = tuple(sorted(powers, reverse=True))
-        result[key] = result.get(key, zero) + value
-    result.strip_zero()
-    return coeff.from_rep(result)
-
-
-def _orbit_terms(orbits: "Coeff") -> Iterator[Tuple[_Exponents, Any]]:
-    """Yield orbit exponents restricted to the slots with positive powers."""
-    for powers, value in orbits.items():
-        if powers and powers[-1] == 0:
-            powers = powers[:powers.index(0)]
-        yield powers, value
-
-
-def _moment_coordinates(orbits: "Coeff") -> Dict[_Exponents, Any]:
-    """Convert orbit averages to products of P_k = sum(x_i**k)/n.
-
-    For the unnormalized sum I over distinct indices, append one index
-    freely, then exclude its collisions with each of the old indices:
-    I(tail, k) = n P_k I(tail) - sum_i I(tail + k e_i).
-    All cached coefficients are integers. No partitions longer than n
-    occur, even if the degree exceeds n.
-
-    For three variables the average of ab over distinct indices is
-    (3*P_1**2 - P_2)/2.
-
-    >>> from sympy import QQ
-    >>> from sympy.abc import a, b, c
-    >>> from triples.utils.expressions import Coeff
-    >>> orbits = Coeff((a*b).as_poly(a, b, c, domain=QQ))
-    >>> _moment_coordinates(orbits) == {(1, 1): QQ(3, 2), (2,): QQ(-1, 2)}
-    True
-    """
-    n = orbits.nvars
-
-    @lru_cache(None)
-    def distinct(parts: _Exponents) -> Dict[_Exponents, int]:
-        if not parts:
-            return {(): 1}
-        tail, k = parts[:-1], parts[-1]
-        result = {key+(k,): n*v for key, v in distinct(tail).items()}
-        for i, power in enumerate(tail):
-            merged = tail[:i] + (power+k,) + tail[i+1:]
-            for key, v in distinct(tuple(sorted(merged, reverse=True))).items():
-                result[key] = result.get(key, 0) - v
-        return result
-
-    counts = [1]
-    result: Dict[_Exponents, Any] = {}
-    for parts, value in _orbit_terms(orbits):
-        while len(counts) <= len(parts):
-            counts.append(counts[-1]*(n+1-len(counts)))
-        scale = value/counts[len(parts)]
-        for key, v in distinct(parts).items():
-            result[key] = result.get(key, orbits.domain.zero) + scale*v
-    return {key: v for key, v in result.items() if v}
-
-
 def _negative_leading_value(orbits: "Coeff") -> bool:
     """Detect a negative value of the leading coefficient in one variable.
 
@@ -300,11 +211,11 @@ def _negative_leading_value(orbits: "Coeff") -> bool:
     return bool(orbits.wrap(diagonal if diagonal else curvature) < 0)
 
 
-def _negative_binary_value(orbits: "Coeff") -> bool:
+def _negative_bivariate_value(orbits: "Coeff") -> bool:
     """Check the exact margin at vectors with j ones and n-j zeros."""
     zero = orbits.domain.zero
     totals: Dict[int, Any] = {}
-    for key, v in _orbit_terms(orbits):
+    for key, v in orbit_terms(orbits):
         totals[len(key)] = totals.get(len(key), zero) + v
     n = orbits.nvars
     support = max(totals, default=0)
@@ -354,20 +265,16 @@ def _orbit_trace(orbits: "Coeff", shape: Tuple[int, ...]) -> "PolyElement":
                 result += count * ring.gens[i]**powers[0] * draw(powers[1:], rest)
         return result.quo_ground(sum(counts))
 
-    return sum((draw(key, shape).mul_ground(v) for key, v in _orbit_terms(orbits)), ring.zero)
+    return sum((draw(key, shape).mul_ground(v) for key, v in orbit_terms(orbits)), ring.zero)
 
 
 def _mean_power_orbits(orbits: "Coeff", value: Any) -> "Coeff":
     """Orbit coefficients of a power of the mean, by counting ordered draws."""
     n, degree = orbits.nvars, orbits.total_degree()
     result = orbits.ring.zero
-    n_factorial, degree_factorial = factorial(n), factorial(degree)
     denominator = n**degree
-    for parts in partitions(degree, m=n):
-        key = tuple(p for p in sorted(parts, reverse=True) for _ in range(parts[p]))
-        orders = degree_factorial // prod(factorial(p)**count for p, count in parts.items())
-        placements = n_factorial // (factorial(n-len(key))*prod(map(factorial, parts.values())))
-        result[key+(0,)*(n-len(key))] = value*(orders*placements)/denominator
+    for key, count in mean_power_counts(n, degree):
+        result[key] = value*count/denominator
     return orbits.from_rep(result)
 
 
@@ -399,7 +306,7 @@ def _squarefree_pair_weight(
     coeff: "Coeff", values: Sequence[Any], pairs: Sequence[_Column],
     singles: Sequence["PolyElement"],
 ) -> Optional["PolyElement"]:
-    """Lift a binary form with at most one power per paired slot.
+    """Lift a bivariate form with at most one power per paired slot.
 
     Given `values[k] = [z**(D-k)*u**k]w`, greedily peel terms
     `z**s*(zu)**t*(z+u)**j` in descending u-degree, maximizing
@@ -443,7 +350,7 @@ def _paired_column_weight(
     coeff: "Coeff", values: Sequence[Any], pair: _Column,
     singles: Sequence["PolyElement"], capacity: int,
 ) -> Optional["PolyElement"]:
-    """Lift a binary form by pairing coefficients on one column.
+    """Lift a bivariate form by pairing coefficients on one column.
 
     Pair indices i, j with i+j <= D using the identity
         trace(a**i*b**j*M) =
@@ -1004,9 +911,9 @@ def _face_candidates(
         if coordinates is not None:
             split = split_hook(orbits, coordinates)
             if split is not None:
-                if allow_multipliers or not _hook_needs_lifting(split.second_differences):
+                if allow_multipliers or not MonomialBasis.needs_lifting(split):
                     block = _hook_orbits_from_coordinates(orbits, coordinates)
-                    yield _FaceLift(block, partial(_render_hook, orbits, split))
+                    yield _FaceLift(block, partial(MonomialBasis(orbits).render_hook, split))
 
     if k >= 2 and any(next(iter(w))):
         capacity = max(orbits.rep)[0]
@@ -1033,7 +940,7 @@ def _sweep(orbits: "Coeff", *, allow_multipliers: bool = True) -> Optional["Expr
             return []
         if _negative_leading_value(residual):
             return None
-        if _negative_binary_value(residual):
+        if _negative_bivariate_value(residual):
             return None
         for index in range(start, len(shapes)):
             shape = shapes[index]
@@ -1101,178 +1008,6 @@ def _hook_orbits_from_coordinates(orbits: "Coeff", coordinates: Sequence[Any]) -
     if prefix:
         block[(d-length+1,)+(1,)*(length-1)+(0,)*(n-length)] = -prefix
     return orbits.from_rep(block)
-
-
-def _schur_needs_lifting(m: int, j: int) -> bool:
-    return m != 2 and (m != 1 or j == 0)
-
-
-def _hook_needs_lifting(schur_terms: "HookSecondDifferences") -> bool:
-    return any(_schur_needs_lifting(m, j) for m, j, _ in schur_terms)
-
-
-def _schur_sum(coeff: "Coeff", schur_terms: "HookSecondDifferences") -> "Expr":
-    """Certify a positive combination of complement-weighted Schur sums using one variance.
-
-    Each triple `(m, j, value)` weights an average over triples of slots `T`. Each
-    summand is a ternary Schur form of exponent `m` in the three slots of `T`,
-    weighted by the elementary symmetric polynomial of degree `j` outside `T`.
-    Transfer this weight to the complement of a single marked vertex `a`.
-    The transfer difference uses two disjoint squared edges. Multiplying the
-    marked-vertex sum by the variance gives squares with roots `(a-b)*(a-c)`
-    and `(b-c)*sum(a-x for x outside T)`. The triple Vandermonde square is
-    weighted by a second divided difference. For a power `m` this is the complete
-    homogeneous polynomial of degree `m-2`. Expanding the elementary complement
-    gives the three terms in `divided`. The middle term's monomial coefficients
-    are their support sizes minus one.
-    """
-    n = coeff.nvars
-    N = n-1
-    ring = coeff.ring
-    xs = ring.gens
-    a, b, c = xs[:3]
-
-    @lru_cache(None)
-    def elementary(start: int, j: int) -> "PolyElement":
-        return _elementary(ring, xs[start:], j)
-
-    @lru_cache(None)
-    def complete(size: int, m: int) -> "PolyElement":
-        if m < 0:
-            return ring.zero
-        padding = (0,)*(n-size)
-        powers = generate_partitions(size, m, equal=True)
-        return ring.from_dict(dict.fromkeys((p+padding for p in powers), coeff.domain.one))
-
-    native: Dict["PolyElement", "PolyElement"] = {}
-    lifted: Dict["PolyElement", "PolyElement"] = {}
-    def add(
-        table: Dict["PolyElement", "PolyElement"],
-        root: "PolyElement",
-        weight: "PolyElement",
-        stabilizer: int,
-    ) -> None:
-        if weight:
-            table[root] = table.get(root, coeff.ring.zero) + weight.quo_ground(stabilizer)
-
-    for m, j, value in schur_terms:
-        scale = value*(2*factorial(j)*factorial(n-3-j))/factorial(n)
-        outside = elementary(3, j)
-        if not _schur_needs_lifting(m, j):
-            if m == 1:
-                # Sum the four-variable identity over the fourth slot.
-                add(native, a-b, scale*a*b*elementary(2, j-1)*(n-j-1)*(n-j-2),
-                    4*j*factorial(n-2))
-                add(native, (a-b)*(c-xs[3]), scale*elementary(4, j-1), 8*j*factorial(n-4))
-            else:
-                add(native, (a-b)*(a+b-c), scale*outside, 4*factorial(n-3))
-            continue
-        # Transfer the complement weight to the single marked vertex a.
-        # The transfer error is a positive block on two disjoint edges.
-        den = N*(N-1)
-        single = scale*(N-j)*(N-j-1)/den
-        weight = single*a**m*elementary(1, j)
-        add(lifted, (a-b)*(a-c), N*weight, 2*factorial(n-3))
-        add(lifted, (b-c)*sum((a-x for x in xs[3:]), ring.zero), weight, 4*factorial(n-3))
-        divided = outside*complete(3, m-2)
-        if j:
-            middle = (a+b+c)*complete(3, m-2)-complete(3, m-1)
-            divided += elementary(3, j-1)*middle + elementary(3, j-2)*a*b*c*complete(3, m-3)
-            edge = ((2*N-j-1)*elementary(4, j-1)*complete(2, m-1)
-                    + (N-j-1)*elementary(4, j-2)*a*b*complete(2, m-2))
-            add(native, (a-b)*(c-xs[3]), scale*edge, 8*den*factorial(n-4))
-        add(lifted, (a-b)*(a-c)*(b-c), N*single*divided, 6*factorial(n-3))
-
-    def render(table: Dict["PolyElement", "PolyElement"]) -> "Expr":
-        return Add(*(SymmetricSum(weight.as_expr()*root.as_expr().factor()**2, coeff.gens, evaluate=False)
-                     for root, weight in table.items()))
-
-    result = render(native)
-    if lifted:
-        variance_sum = SymmetricSum((coeff.gens[0]-coeff.gens[1])**2, coeff.gens, evaluate=False)
-        result += 2*factorial(n-2)*render(lifted)/variance_sum
-    return result
-
-
-def _hook_differences(orbits: "Coeff", *, moments: bool = False) -> Optional["HookDecomposition"]:
-    """Combine dominance transfers with convexity of the hook sequence.
-
-    In either basis H_s has parts (d-s+1, 1,...,1). A positive nonhook
-    with first part a dominates H_(d-a+1), and H_s dominates every
-    negative nonhook of length s. Direct transfers between comparable
-    nonhooks maximize all the remaining first-difference coefficients.
-    Their prefix sums give the second-difference coordinates.
-
-    Examples
-    --------
-    :: gens = [a,b,c,d,e], sym = "sym", ineqs = [a,b,c,d,e]
-
-    => s(a)s(a7)-2s(ab)s(a6)+s(abc)s(a5)
-
-    => s(3a5b5-2a4b4c2)
-
-    => s(a6-2a5b+a4bc+a2b2c2-a2b2cd)
-
-    => 5(a4+b4+c4+d4+e4)3-(a3+b3+c3+d3+e3)4
-
-    :: gens = [a,b,c,d], sym = "sym", ineqs = [a,b,c,d]
-
-    => 16(a6+b6+c6+d6)-8(a5+b5+c5+d5)(a+b+c+d)+(a4+b4+c4+d4)(a+b+c+d)2+(2-sqrt(3))(4(a3+b3+c3+d3)2-(a2+b2+c2+d2)3)
-
-    :: gens = [a,b,c,d,e,f], sym = "sym", ineqs = [a,b,c,d,e,f]
-
-    => 3125(a6+b6+c6+d6+e6+f6-6abcdef)-(a+b+c+d+e+f)6+46656abcdef
-    """
-    d = orbits.total_degree()
-    if moments:
-        return decompose_partitions(orbits, _moment_coordinates(orbits).items(), d)
-    return decompose_partitions(orbits, _orbit_terms(orbits), min(d, orbits.nvars))
-
-
-def _render_hook(coeff: "Coeff", proof: "HookDecomposition", *, moments: bool = False) -> "Expr":
-    """Pair the two orientations of each exponent transfer.
-
-    With independent draws, equal indices contribute zero to the pair
-    square. A second difference is P_1**j times the average of
-    a**m*(a-P_1)**2. With distinct draws it is a weighted Schur sum.
-    """
-    xs = coeff.gens
-    n = len(xs)
-    a, b = xs[:2]
-
-    @lru_cache(None)
-    def moment(k: int) -> "Expr":
-        return Add(*(x**k for x in xs))/n
-
-    def weight(parts: _Exponents, value: Any, start: int) -> "Expr":
-        if moments:
-            return coeff.to_sympy(value)*Mul(*(moment(k) for k in parts))
-        return coeff.to_sympy(value)*Mul(*(x**k for x, k in zip(xs[start:], parts)))
-
-    def average(seed: "Expr") -> "Expr":
-        # Avoid enumerating permutations to canonicalize a large sum.
-        return SymmetricSum(seed, xs, evaluate=False)/factorial(n)
-
-    result = Add()
-    if proof.positive:
-        terms = Add(*(weight(key, v, 0) for key, v in proof.positive.items()))
-        result += terms if moments else average(terms)
-    if proof.transfers:
-        pairs = []
-        for (i, j, tail), value in proof.transfers.items():
-            m = i-j-2
-            quotient = Add(*(a**k*b**(m-k) for k in range(m+1)))
-            pairs.append(weight(tail, value, 2)*(a*b)**j*quotient)
-        edges = average((a-b)**2*Add(*pairs))/2
-        result += edges*(n-1)/n if moments else edges
-    if proof.second_differences:
-        if moments:
-            mean = moment(1)
-            terms = Add(*(coeff.to_sympy(v)*a**m*mean**j for m, j, v in proof.second_differences))
-            result += average((a-mean)**2*terms)
-        else:
-            result += _schur_sum(coeff, proof.second_differences)
-    return result
 
 
 class _EdgeWeight(Dict[_EdgeWeightKey, Any]):
@@ -1352,25 +1087,21 @@ class _EdgeWeight(Dict[_EdgeWeightKey, Any]):
 
 @lru_cache(256)
 def _pair_derivative_quotient(i: int, j: int) -> Tuple[Tuple[int, int, int, int], ...]:
-    """Divide the derivative difference of a symmetric monomial pair by a-b."""
-    ring = ZZ.poly_ring('a', 'b').ring
-    a, b = ring.gens
-    pair = a**i*b**j
-    if i != j:
-        pair += a**j*b**i
-    quotient = (pair.diff(a)-pair.diff(b)).exquo(a-b)
-    U, V, A = (a-b)**2, a*b, a+b
-    m, odd = divmod(i+j-2, 2)
+    """Apply (d/da - d/db)/(a-b) = 4*d/dU - d/dV, with A = a+b fixed.
+
+    A reflected pair contributes V**j times a single column of the
+    bivariate transform. The central monomial occurs just once.
+    """
+    k, odd = divmod(i-j, 2)
+    col = pair_column(k, bool(odd)) if i != j else [1]
+    h = k+j
     result = []
-    # Symmetric integer polynomials lie in Z[A,V] and A**2=U+4*V.
-    for k in range(m+1):
-        # At a=b=1 only the constant term in U survives.
-        value = int(sum(quotient.values(), ZZ.zero))//(1+odd)
-        if value:
-            result.append((k, m-k, odd, value))
-            quotient -= value*V**(m-k)*A**odd
-        if k < m:
-            quotient = quotient.exquo(U)
+    for u, value in enumerate(col):
+        weight = -(h-u)*value
+        if u < k:
+            weight += 4*(u+1)*col[u+1]
+        if weight:
+            result.append((u, h-u-1, odd, weight))
     return tuple(result)
 
 
@@ -1379,7 +1110,7 @@ def _edge_derivative_quotient(orbits: "Coeff") -> _EdgeWeight:
     n, domain = orbits.nvars, orbits.domain
     placements = domain.convert(n*(n-1))
     result = _EdgeWeight(domain, n)
-    for powers, value in _orbit_terms(orbits):
+    for powers, value in orbit_terms(orbits):
         counts = Counter(powers)
         if len(powers) < n:
             counts[0] = n-len(powers)
@@ -1468,7 +1199,7 @@ def _peel_mean_weight(
         ring = domain.poly_ring(*orbits.gens[:height]).ring
         lead = ring.term_new(tuple(range(height-1, -1, -1)), domain.convert(factorial(height)))
         column = _orbit_coeffs(orbits.from_rep(lead*_vandermonde(ring.gens)))
-        return tuple(_orbit_terms(column))
+        return tuple(orbit_terms(column))
 
     for shape in _collision_shapes(n, degree):
         if shape[0] >= n-1:
@@ -1628,7 +1359,10 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     First try dominance and hook convexity in two bases: monomial
     averages and products of normalized power sums. Both give weighted
     pair squares. Second differences give Schur sums in the former
-    basis and squares about the mean in the latter.
+    basis and squares about the mean in the latter. For power sums a
+    signed combination of these squares can also be proved by checking
+    a univariate weight on the range of x/mean(x). Next try products of
+    weighted moments and projections onto chains with two varying exponents.
 
     Process multiplicities in increasing order of the degree of their column
     Vandermonde square. A block of shape `lambda` vanishes on every shape it
@@ -1678,18 +1412,19 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     if _nonnegative(coeff, orbits.rep.values()):
         return coeff.rep.as_expr()
 
-    hook = _hook_differences(orbits) if degree > 3 else None
-    if hook is not None and not _hook_needs_lifting(hook.second_differences):
-        return _render_hook(orbits, hook)
     if degree > 3:
-        moments = _hook_differences(orbits, moments=True)
-        if moments is not None:
-            return _render_hook(orbits, moments, moments=True)
+        monomials = MonomialBasis(orbits)
+        for basis in (monomials, MomentBasis(orbits)):
+            solution = basis.prove()
+            if solution is not None:
+                return solution
+        if monomials.lifted_hook is not None:
+            solution = _sweep(orbits, allow_multipliers=False)
+            if solution is not None:
+                return solution
+            return monomials.render_hook(monomials.lifted_hook)
 
-    # Try original-degree heuristics before lifting the degree
-    solution = _sweep(orbits, allow_multipliers=hook is None)
-    if solution is None and hook is not None:
-        return _render_hook(orbits, hook)
+    solution = _sweep(orbits)
     if solution is None:
         solution = _mean_contraction(coeff, orbits)
     if solution is None:

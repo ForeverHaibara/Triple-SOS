@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
 from mpmath import mp
@@ -19,6 +19,44 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from sympy.polys.rings import PolyElement
+
+
+def adjacent_squares(values: Sequence[Any]) -> Optional[List[Tuple[int, Any, Any]]]:
+    """Try completing adjacent squares on the nonnegative half-line.
+
+    Given coefficients in ascending order, return triples (k, a, r)
+    representing a*t**k*(1-r*t)**2 with a >= 0. Coefficients must support
+    ordered field arithmetic. Python integer quotients are taken exactly.
+    Return None if a required sign is unknown or this greedy choice fails.
+    For example, the squares in (1+t)*(1-t)**2 overlap and can be missed.
+
+    >>> adjacent_squares([0, 3, -2, 1]) == [(1, 3, QQ(1, 3)), (3, QQ(2, 3), 0)]
+    True
+    >>> adjacent_squares([1, -1]) is None
+    True
+    >>> adjacent_squares([1, -3, 2]) is None
+    True
+    >>> adjacent_squares([1, -1, -1, 1]) is None
+    True
+    """
+    row = list(values)
+    blocks = []
+    for k, a in enumerate(row):
+        if not a:
+            continue
+        if not (a >= 0):
+            return None
+        r: Any = 0
+        if k+1 < len(row) and row[k+1] < 0:
+            if k+2 == len(row):
+                return None
+            b = -row[k+1]
+            r = QQ(b, 2*a) if isinstance(a, int) and isinstance(b, int) else b/(2*a)
+            row[k+1] = 0
+            row[k+2] -= b*r/2
+        blocks.append((k, a, r))
+    return blocks
+
 
 T = float
 C = complex
@@ -609,9 +647,12 @@ def _prove_univariate(p: Poly, over_positive_reals=False) -> Optional[Tuple[SOSE
     return prod.a, prod.b
 
 
+IntervalProof = List[Tuple[Expr, List[Tuple[Expr, Poly]]]]
+
+
 def prove_univariate(poly: Union[Poly, Expr, List], interval: Tuple[Optional[Expr], Optional[Expr]]=(None, None),
     return_type = 'expr'
-) -> Optional[Union[Expr, List[Tuple[Expr, Poly]], List[Tuple[Expr, SOSlist]]]]:
+) -> Optional[Union[Expr, IntervalProof, List[Tuple[Expr, SOSlist]]]]:
     """
     Prove a univariate polynomial to be nonnegative over an interval.
 
@@ -864,7 +905,7 @@ def prove_univariate_interval(
     if not return_raw:
         return prove_univariate(poly, interval)
     # else:
-    res = prove_univariate(poly, interval, return_type='list')
+    res = cast(Optional[IntervalProof], prove_univariate(poly, interval, return_type='list'))
     if res is None:
         return None
     return [

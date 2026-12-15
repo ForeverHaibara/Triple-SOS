@@ -1,13 +1,14 @@
-"""Dominance transfers and convexity along the chain of hook partitions.
+"""Dominance transfers and projection onto descending chains of partitions.
 
 Decompose coefficients indexed by partitions of a fixed degree. The caller
 chooses the basis, supplies the length of the hook chain and renders the
-result as a polynomial certificate. The same decomposition works for
-monomial averages and products of normalized power sums.
+result as a polynomial certificate. Projection uses only dominance. The
+remaining chain can be tested by discrete convexity in either basis, or
+by a stronger criterion specific to the chosen basis.
 """
 from functools import lru_cache
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, TypeVar
 
 from ....utils.expressions.coeff import PartialOrderElement
 
@@ -15,8 +16,12 @@ if TYPE_CHECKING:
     from ....utils.expressions import Coeff
 
 
+_U = TypeVar('_U')
+_V = TypeVar('_V')
 _Parts = Tuple[int, ...]
 _Weights = Dict[_Parts, Any]
+# A dominance comparison can stand for many unit transfers.
+_Move = Tuple[_Parts, _Parts, Any]
 # (i, j, tail) records the unit transfer (i, j) -> (i-1, j+1).
 _Transfers = Dict[Tuple[int, int, _Parts], Any]
 # (m, j, value) encodes value times the second difference at H_(j+1),
@@ -24,114 +29,289 @@ _Transfers = Dict[Tuple[int, int, _Parts], Any]
 HookSecondDifferences = List[Tuple[int, int, Any]]
 
 
-class HookDecomposition(NamedTuple):
-    """Unit transfers, weighted hook second differences and positive terms."""
-    transfers: _Transfers
-    second_differences: HookSecondDifferences
-    positive: _Weights
+# Chain coefficients, weighted comparisons and leftover positive terms.
+Projection = Tuple[List[Any], List[Tuple[_U, _U, Any]], Dict[_U, Any]]
 
 
-def _match(coeff: "Coeff", supply: _Weights, demand: _Weights) -> Optional[Dict[_Parts, _Weights]]:
-    """Match nonhooks, leaving unmatched weights in supply and demand.
+def max_weight_bipartite_flow(
+    edges: Iterable[Tuple[_U, _V]], a: Dict[_U, Any], b: Dict[_V, Any],
+    p: Dict[_U, int], q: Dict[_V, int],
+) -> Optional[Dict[Tuple[_U, _V], Any]]:
+    """Find a maximum-weight fractional matching on a bipartite graph.
 
-    A donor with first part a can reach hook p = d-a+1. A recipient of
-    length q can be reached from hook q. A direct match saves one unit
-    of *every* hook difference D_k with q <= k < p. Skip p <= q, where
-    going through the hooks already works.
+    Given edges E, nonnegative vertex capacities a, b and integer positions
+    p, q on the left and right respectively, solve
+    ```
+        maximize  sum((p[i] - q[j]) * x[i,j] for (i,j) in E)
+        subject to  sum_j x[i,j] <= a[i]  for every i,
+                    sum_i x[i,j] <= b[j]  for every j,
+                    x[i,j] >= 0           for every edge.
+    ```
+    The same solution simultaneously maximizes, for every integer k,
+    the total flow across the cut at k:
+    ```
+        R[k] = sum(x[i,j] for (i,j) in E if q[j] <= k < p[i]).
+    ```
+    Return the nonzero x[i,j] without modifying the inputs, or None if
+    a required capacity comparison cannot be established.
 
-    Process decreasing p, augmenting to the smallest reachable q. This
-    maximizes the saving simultaneously at every cut k. Indeed, while
-    p > k we maintain a maximum matching to q <= k. An augmenting path
-    ending there cannot pass through a matched q' > k: its suffix would
-    already augment the previous matching. Once no such endpoint is
-    reachable the cut is saturated to its maximum. Later donors p <= k
-    can only end at q <= k, and by the same suffix argument cannot
-    displace a match across the cut.
-
-    The first donor can serve either target. Reroute one unit to the
-    longer target so the second donor can serve the shorter one.
-
-    >>> from sympy import QQ
-    >>> from sympy.abc import a, b, c, d, e
-    >>> from triples.utils.expressions import Coeff
-    >>> coeff = Coeff((a**11).as_poly(a, b, c, d, e, domain=QQ))
-    >>> high, other = (4, 4, 2, 1), (5, 2, 2, 2)
-    >>> short, long = (4, 3, 2, 2), (4, 4, 1, 1, 1)
-    >>> flow = _match(coeff, {high: QQ(3), other: QQ(1)}, {short: QQ(2), long: QQ(2)})
-    >>> flow == {short: {high: 1, other: 1}, long: {high: 2}}
+    >>> edges = [(0, 0), (0, 1), (1, 0)]
+    >>> x = max_weight_bipartite_flow(edges,
+    ... {0: 3, 1: 1}, {0: 2, 1: 2}, {0: 8, 1: 7}, {0: 4, 1: 5})
+    >>> x == {(0, 0): 1, (1, 0): 1, (0, 1): 2}
     True
+    >>> max_weight_bipartite_flow(edges,
+    ... {0: 1, 1: 1}, {0: 1, 1: 1}, {0: 6, 1: 4}, {0: 3, 1: 5})
+    {(0, 0): 1}
+    """
+    a, b = a.copy(), b.copy()
+    adj: Dict[_U, List[_V]] = {i: [] for i in a}
+    flow: Dict[_V, Dict[_U, Any]] = {j: {} for j in b}
+    for i, j in edges:
+        if p[i] > q[j]:
+            adj[i].append(j)
+    for row in adj.values():
+        row.sort(key=q.__getitem__)
 
-    Here rerouting would increase the matched mass but lose a unit at D_4.
+    # Internal rewards cancel on an alternating path. Its gain per unit
+    # is p[source] - q[end], so seek the smallest reachable q below p[source].
+    for source in sorted(a, key=p.__getitem__, reverse=True):
+        while a[source]:
+            queue = [source]
+            # Separate predecessors allow the two sides to share labels.
+            left: Dict[_U, _V] = {}
+            right: Dict[_V, _U] = {}
+            best = None
+            for i in queue:
+                for j in adj[i]:
+                    if q[j] >= (p[source] if best is None else best[0]):
+                        break
+                    if j in right:
+                        continue
+                    right[j] = i
+                    if b[j]:
+                        best = q[j], j
+                        break
+                    for other in flow[j]:
+                        if other != source and other not in left:
+                            left[other] = j
+                            queue.append(other)
+            if best is None:
+                break
+            _, end = best
 
-    >>> coeff = Coeff((a**9).as_poly(a, b, c, d, e, domain=QQ))
-    >>> high, other = (4, 3, 2), (6, 2, 1)
-    >>> short, long = (3, 3, 3), (3, 2, 2, 1, 1)
-    >>> flow = _match(coeff, {high: QQ.one, other: QQ.one}, {short: QQ.one, long: QQ.one})
-    >>> flow == {short: {high: 1}, long: {}}
+            # Only reverse edges constrain the path between its endpoints.
+            caps = [a[source], b[end]]
+            j = end
+            while right[j] != source:
+                i = right[j]
+                j = left[i]
+                caps.append(flow[j][i])
+            amount = min(caps)
+            if not all(v >= amount for v in caps):
+                return None
+            a[source] -= amount
+            b[end] -= amount
+            j = end
+            while True:
+                i = right[j]
+                flow[j][i] = flow[j][i] + amount if i in flow[j] else amount
+                if i == source:
+                    break
+                j = left[i]
+                flow[j][i] -= amount
+                if not flow[j][i]:
+                    del flow[j][i]
+    return {(i, j): v for j, row in flow.items() for i, v in row.items()}
+
+
+def difference_coordinates(values: Sequence[Any], order: int) -> List[Any]:
+    """Change coordinates from G[j] to differences D G[j] = G[j] - G[j+1].
+
+    Output the order-th differences left to right, then the rightmost
+    difference of each lower order, down to G[-1]. Each summation by
+    parts fixes one more boundary coefficient. If all orders through
+    the requested one are nonnegative, this triangular basis generates
+    their entire cone. Stop at the highest order available.
+
+    >>> difference_coordinates([2, -1, 3], 0)
+    [2, -1, 3]
+    >>> difference_coordinates([2, -1, 3], 1)
+    [2, 1, 4]
+    >>> difference_coordinates([1, -3, 3, -1, 0], 3)
+    [1, 0, 0, 0, 0]
+    >>> difference_coordinates([1, -2, 2, 1], 2)
+    [1, 0, 1, 2]
+    """
+    if order < 0:
+        raise ValueError("Difference order must be nonnegative")
+    row = list(values)
+    for i in range(min(order, len(row)-1)):
+        end = len(row)-i
+        row[:end] = accumulate(row[:end])
+    return row
+
+
+def split_nonnegative_sequence(values: Sequence[Any]) -> Optional[Tuple[List[Any], List[Any]]]:
+    """Split each entry `values[i]` into `sum(steps[:i+1]) + gaps[i]`.
+
+    For totally ordered entries, suffix minima maximize each prefix sum
+    of `steps` and minimize every gap. The last gap is zero.
+    Return `None` if any required sign cannot be certified.
+
+    >>> split_nonnegative_sequence([5, 3, 2, 4])
+    ([2, 0, 0, 2], [3, 1, 0, 0])
+    >>> split_nonnegative_sequence([2, -1]) is None
     True
     """
-    zero = coeff.domain.zero
-    flow: Dict[_Parts, _Weights] = {low: {} for low in demand}
-    if not demand:
-        return flow
-    degree = coeff.total_degree()
-    targets = sorted(demand, key=len)
-    prefixes = {low: tuple(accumulate(low)) for low in targets}
+    if not values:
+        return [], []
 
-    @lru_cache(None)
-    def neighbors(high: _Parts) -> List[_Parts]:
-        prefix = tuple(accumulate(high))
-        return [low for low in targets if len(low) <= degree-high[0]
-                and all(a >= b for a, b in zip(prefix, prefixes[low]))]
+    zero = values[0]*0
+    if not all(value >= zero for value in values):
+        return None
 
-    for source in sorted(supply):
-        while supply[source]:
-            # Forward arcs have unlimited capacity. Reverse arcs can undo
-            # a previous choice, up to the amount already assigned.
-            queue = [source]
-            parent = {source: source}
-            # Bound the entire path by the first donor, even on rerouting.
-            limit = degree-source[0]+1
-            end = None
-            for high in queue:
-                for low in neighbors(high):
-                    if len(low) >= limit:
-                        break
-                    if low in parent:
-                        continue
-                    parent[low] = high
-                    if demand[low]:
-                        limit, end = len(low), low
-                        break
-                    for other in flow[low]:
-                        if other not in parent:
-                            parent[other] = low
-                            queue.append(other)
-            if end is None:
-                break
-            capacities = [supply[source], demand[end]]
-            low = end
-            while parent[low] != source:
-                high = parent[low]
-                low = parent[high]
-                capacities.append(flow[low][high])
-            amount = min(capacities, key=coeff.wrap)
-            # A custom coefficient order need not be total.
-            if not all(coeff.prove_implicit(v-amount) for v in capacities):
+    minima = list(values)
+    for i in range(len(minima)-2, -1, -1):
+        minima[i] = min(minima[i], minima[i+1])
+    steps = [minima[0]] + [r-l for l, r in zip(minima, minima[1:])]
+    gaps = [v-m for v, m in zip(values, minima)]
+    if any(not (v >= zero) for v in steps + gaps):
+        return None
+    return steps, gaps
+
+
+def project_chain(
+    terms: Iterable[Tuple[_U, Any]], chain: Sequence[_U], dominates: Callable[[_U, _U], bool],
+) -> Optional[Projection[_U]]:
+    """Project weights on a finite poset onto a strictly descending chain.
+
+    Supply distinct hashable keys, comparable scalar weights, and a reflexive
+    order relation. Return (values, moves, positive) representing the input as
+    ```
+        sum(values[j]*G[j]) + sum(w*(u-v) for u,v,w in moves)
+        + sum(w*u for u,w in positive.items()).
+    ```
+    Every move has u >= v and w >= 0. All prefixes of values are maximized
+    simultaneously. Thus any chain test closed under adding adjacent differences
+    and the final element may reuse this projection. Return None on an unmet
+    demand or an indeterminate comparison.
+
+    >>> project_chain([(12, 3), (2, -1)], [6, 3, 1], lambda a, b: a % b == 0)
+    ([2, 0, 0], [(12, 6, 3), (6, 2, 1)], {})
+    """
+    def bounds(u: _U) -> Tuple[int, int]:
+        q = -1
+        for j, v in enumerate(chain):
+            if dominates(v, u):
+                q = j
+            if dominates(u, v):
+                return j, q
+        return len(chain), q
+
+    return _project(terms, len(chain), chain.__getitem__, bounds, dominates)
+
+
+def _project(
+    terms: Iterable[Tuple[_U, Any]], length: int, at: Callable[[int], _U],
+    bounds: Callable[[_U], Tuple[int, int]], dominates: Callable[[_U, _U], bool],
+) -> Optional[Projection[_U]]:
+    """Allow implicit chains with a cheap inverse, e.g. the hook chain.
+
+    p(u) is the first index dominated by u, q(u) the last dominating u.
+    The sentinels length and -1 denote unreachable endpoints.
+    """
+    values: List[Any] = [0]*length
+    supply: Dict[_U, Any] = {}
+    demand: Dict[_U, Any] = {}
+    p: Dict[_U, int] = {}
+    q: Dict[_U, int] = {}
+    for u, v in terms:
+        if not v:
+            continue
+        i, j = bounds(u)
+        if i == j:
+            values[i] = v
+        elif v >= 0:
+            p[u], supply[u] = i, v
+        elif -v >= 0:
+            q[u], demand[u] = j, -v
+        else:
+            return None
+
+    # Bypassing the chain improves precisely the prefixes q through p-1.
+    # The two extreme cuts handle unreachable demands and stranded supply.
+    moves: List[Tuple[_U, _U, Any]] = []
+    if supply and demand:
+        edges = ((u, v) for u in supply for v in demand if q[v] < p[u] and dominates(u, v))
+        flow = max_weight_bipartite_flow(edges, supply, demand, p, q)
+        if flow is None:
+            return None
+        for (u, v), w in flow.items():
+            supply[u] -= w
+            demand[v] -= w
+            moves.append((u, v, w))
+
+    positive: Dict[_U, Any] = {}
+    for u, w in supply.items():
+        if w:
+            if p[u] == length:
+                positive[u] = w
+            else:
+                values[p[u]] += w
+                moves.append((u, at(p[u]), w))
+    for v, w in demand.items():
+        if w:
+            if q[v] < 0:
                 return None
-            supply[source] -= amount
-            demand[end] -= amount
-            low = end
-            while True:
-                high = parent[low]
-                flow[low][high] = flow[low].get(high, zero) + amount
-                if high == source:
-                    break
-                low = parent[high]
-                flow[low][high] -= amount
-                if not flow[low][high]:
-                    del flow[low][high]
-    return flow
+            values[q[v]] -= w
+            moves.append((at(q[v]), v, w))
+    return values, moves, positive
+
+
+def _partition_order() -> Callable[[_Parts, _Parts], bool]:
+    """Cache prefix sums only for the lifetime of a single projection."""
+    @lru_cache(None)
+    def prefixes(u: _Parts) -> _Parts:
+        return tuple(accumulate(u))
+
+    def dominates(u: _Parts, v: _Parts) -> bool:
+        return all(x >= y for x, y in zip(prefixes(u), prefixes(v)))
+
+    return dominates
+
+
+def _unwrap(value: Any) -> Any:
+    return value.arg if isinstance(value, PartialOrderElement) else value
+
+
+def _raw_projection(
+    coeff: "Coeff", result: Optional[Projection[_Parts]],
+) -> Optional[Projection[_Parts]]:
+    if result is None:
+        return None
+    values, moves, positive = result
+    return (
+        [_unwrap(v) if v else coeff.domain.zero for v in values],
+        [(u, v, _unwrap(w)) for u, v, w in moves],
+        {u: _unwrap(w) for u, w in positive.items()},
+    )
+
+
+def project_partition_chain(
+    coeff: "Coeff", terms: Iterable[Tuple[_Parts, Any]], chain: Sequence[_Parts],
+) -> Optional[Projection[_Parts]]:
+    """Adapt equal-degree partitions and the coefficient order to project_chain."""
+    ordered = ((u, coeff.wrap(v)) for u, v in terms)
+    return _raw_projection(coeff, project_chain(ordered, chain, _partition_order()))
+
+
+def unit_transfers(moves: Iterable[_Move]) -> _Transfers:
+    """Expand comparisons only after the residual chain has a proof."""
+    transfers: _Transfers = {}
+    for high, low, value in moves:
+        _transfer(transfers, high, low, value)
+    return transfers
 
 
 def _transfer(transfers: _Transfers, high: _Parts, low: _Parts, weight: Any) -> None:
@@ -156,42 +336,50 @@ def _transfer(transfers: _Transfers, high: _Parts, low: _Parts, weight: Any) -> 
             slots[j] += 1
 
 
-def _split_nonnegative_sequence(values: Sequence[Any]) -> Optional[Tuple[List[Any], List[Any]]]:
-    """Split each entry `values[i]` into `sum(steps[:i+1]) + gaps[i]`.
+class HookDecomposition(NamedTuple):
+    """Unit transfers, weighted hook second differences and positive terms."""
+    transfers: _Transfers
+    second_differences: HookSecondDifferences
+    positive: _Weights
 
-    For totally ordered entries, suffix minima maximize each prefix sum
-    of `steps` and minimize every gap. The last gap is zero.
-    Return `None` if any required sign cannot be certified.
 
-    >>> _split_nonnegative_sequence([5, 3, 2, 4])
-    ([2, 0, 0, 2], [3, 1, 0, 0])
-    >>> _split_nonnegative_sequence([2, -1]) is None
-    True
+class HookProjection(NamedTuple):
+    """Certified terms plus a signed combination of hook differences.
+
+    The last hook's surplus is already in `positive`. The remaining
+    coordinates multiply C_1, ..., C_(L-2), D_(L-1) in that order. They
+    are the two prefix sums of the hook coefficients, omitting the last
+    hook. Keeping them signed lets other chain tests reuse the matching.
     """
-    if not values:
-        return [], []
+    degree: int
+    moves: List[_Move]
+    positive: _Weights
+    coordinates: Tuple[Any, ...]
 
-    zero = values[0]*0
-    if not all(value >= zero for value in values):
-        return None
+    def base(self) -> HookDecomposition:
+        """Return the terms outside the chain for a separate chain proof."""
+        return HookDecomposition(unit_transfers(self.moves), [], self.positive)
 
-    minima = list(values)
-    for i in range(len(minima)-2, -1, -1):
-        minima[i] = min(minima[i], minima[i+1])
-    steps = [minima[0]] + [r-l for l, r in zip(minima, minima[1:])]
-    gaps = [v-m for v, m in zip(values, minima)]
-    if any(not (v >= zero) for v in steps + gaps):
-        return None
-    return steps, gaps
+    def split(self, coeff: "Coeff") -> Optional[HookDecomposition]:
+        """Complete the projection using monotonicity and convexity."""
+        chain = split_hook(coeff, self.coordinates, degree=self.degree)
+        if chain is None:
+            return None
+        for high, low, value in self.moves:
+            _transfer(chain.transfers, high, low, value)
+        return HookDecomposition(chain.transfers, chain.second_differences, self.positive)
 
 
-def split_hook(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[HookDecomposition]:
+def split_hook(
+    coeff: "Coeff", coordinates: Sequence[Any], *, degree: Optional[int] = None,
+) -> Optional[HookDecomposition]:
     """Express a hook combination using nonnegative first and second differences.
 
     For hook terms H_1, ..., H_L in either basis, set D_s = H_s-H_(s+1)
     and C_s = D_s-D_(s+1). The input lists coefficients in
     the basis `C_1, ..., C_(L-2), D_(L-1)`. Suffix minima give the cumulative
-    coefficients of `D_s` and minimize the coefficients of `C_s`.
+    coefficients of `D_s` and minimize the coefficients of `C_s`. Pass
+    the reduced degree if a common factor has already been extracted.
 
     The coordinates `(3, 1, 2)` give `D_1 + D_3 + 2*C_1` in degree four.
 
@@ -205,18 +393,15 @@ def split_hook(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[HookDecom
     >>> second_differences == [(2, 0, QQ(2))]
     True
     """
-    split = _split_nonnegative_sequence([coeff.wrap(value) for value in coordinates])
+    split = split_nonnegative_sequence([coeff.wrap(value) for value in coordinates])
     if split is None:
         return None
     steps, gaps = split
-    d = coeff.total_degree()
+    d = coeff.total_degree() if degree is None else degree
     transfers: _Transfers = {}
     second_differences: HookSecondDifferences = []
     for j, (step, second_difference) in enumerate(zip(steps, gaps)):
-        if isinstance(step, PartialOrderElement):
-            step = step.arg
-        if isinstance(second_difference, PartialOrderElement):
-            second_difference = second_difference.arg
+        step, second_difference = _unwrap(step), _unwrap(second_difference)
         if step:
             transfers[d-j, 0, (1,)*j] = step
         if second_difference:
@@ -224,15 +409,15 @@ def split_hook(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional[HookDecom
     return HookDecomposition(transfers, second_differences, {})
 
 
-def decompose_partitions(
-    coeff: "Coeff", terms: Iterable[Tuple[_Parts, Any]], length: int,
-) -> Optional[HookDecomposition]:
-    """Reduce to hook coordinates, unit transfers and positive summands.
+def project_partitions(
+    coeff: "Coeff", terms: Iterable[Tuple[_Parts, Any]], degree: int, *, length: Optional[int] = None,
+) -> Optional[HookProjection]:
+    """Project onto the hook chain by unit transfers and positive summands.
 
-    H_s has parts (d-s+1, 1,...,1). Route each unmatched term through
-    its nearest comparable hook. For d > n some donors cannot reach any
-    hook of length <= n. Their unmatched mass must be left as positive
-    summands. The cut at k = n minimizes this mass too.
+    The matching maximizes the coefficient of each D_k simultaneously.
+    It works for any chain test closed under adding nonnegative multiples
+    of D_k. Set `degree` after removing any common factors. The chain
+    has full length unless the basis limits the number of slots.
 
     Supply each partition once, in descending order of its positive
     parts. Here C_1 is combined with a single transfer from 222 to 2211.
@@ -241,57 +426,36 @@ def decompose_partitions(
     >>> from triples.utils.expressions import Coeff
     >>> coeff = Coeff((a**6).as_poly(a, b, c, d, e, domain='QQ'))
     >>> terms = {(6,): 1, (5, 1): -2, (4, 1, 1): 1, (2, 2, 2): 1, (2, 2, 1, 1): -1}
-    >>> result = decompose_partitions(coeff, terms.items(), 5)
+    >>> result = project_partitions(coeff, terms.items(), 6, length=5).split(coeff)
     >>> result.second_differences == [(4, 0, 1)] and result.transfers == {(2, 0, (2, 2)): 1}
     True
-    >>> decompose_partitions(coeff, [((3, 1, 1, 1), 1), ((2, 2, 2), -1)], 5) is None
+
+    Projection can succeed even if the remaining hook fails the difference test.
+
+    >>> terms = {(3, 1, 1, 1): 1, (2, 2, 2): -1}
+    >>> project_partitions(coeff, terms.items(), 6, length=5).split(coeff) is None
     True
     """
-    d = coeff.total_degree()
-    zero = coeff.domain.zero
-    hooks = [zero]*(length+1)
-    supply: _Weights = {}
-    demand: _Weights = {}
-    for parts, v in terms:
-        if len(parts) == 1 or parts[1] == 1:
-            hooks[len(parts)] += v
-        elif coeff.prove_implicit(v):
-            supply[parts] = v
-        elif coeff.prove_implicit(-v):
-            demand[parts] = -v
-        else:
-            return None
-
-    flow = _match(coeff, supply, demand)
-    if flow is None:
+    if length is None:
+        length = degree
+    if not 1 <= length <= degree:
         return None
-    positive: _Weights = {}
-    for parts, v in supply.items():
-        p = d-parts[0]+1
-        if p <= length:
-            hooks[p] += v
-        elif v:
-            positive[parts] = v
-    for parts, v in demand.items():
-        hooks[len(parts)] -= v
 
-    surplus = sum(hooks, zero)
+    def at(j: int) -> _Parts:
+        return (degree-j,) + (1,)*j
+
+    def bounds(u: _Parts) -> Tuple[int, int]:
+        return min(degree-u[0], length), min(len(u), length)-1
+
+    ordered = ((u, coeff.wrap(v)) for u, v in terms)
+    projection = _raw_projection(coeff, _project(ordered, length, at, bounds, _partition_order()))
+    if projection is None:
+        return None
+    hooks, moves, positive = projection
+    coordinates = difference_coordinates(hooks, 2)
+    surplus = coordinates.pop()
     if not coeff.prove_implicit(surplus):
         return None
     if surplus:
-        positive[(d-length+1,)+(1,)*(length-1)] = surplus
-    coordinates = list(accumulate(accumulate(hooks[1:length])))
-    split = split_hook(coeff, coordinates)
-    if split is None:
-        return None
-
-    transfers = split.transfers
-    for low, donors in flow.items():
-        for high, v in donors.items():
-            _transfer(transfers, high, low, v)
-        if demand[low]:
-            _transfer(transfers, (d-len(low)+1,)+(1,)*(len(low)-1), low, demand[low])
-    for high, v in supply.items():
-        if v and d-high[0] < length:
-            _transfer(transfers, high, (high[0],)+(1,)*(d-high[0]), v)
-    return HookDecomposition(transfers, split.second_differences, positive)
+        positive[at(length-1)] = surplus
+    return HookProjection(degree, moves, positive, tuple(coordinates))

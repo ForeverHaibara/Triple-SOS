@@ -1,0 +1,167 @@
+"""Monomial averages over distinct slots and their Schur certificates."""
+from functools import lru_cache
+from math import factorial
+from typing import TYPE_CHECKING, Dict, Optional
+
+from sympy import Add, Mul
+
+from .basis import ExchangeableBasis, permutation_average
+from .coordinates import elementary as _elementary, orbit_terms
+from ..majorization import project_partitions
+from .....utils.expressions import SymmetricSum
+from .....utils.monomials import generate_partitions
+
+if TYPE_CHECKING:
+    from sympy import Expr
+    from sympy.polys.rings import PolyElement
+
+    from .coordinates import Parts, Terms
+    from ..majorization import HookDecomposition, HookSecondDifferences
+    from .....utils.expressions import Coeff
+
+
+class MonomialBasis(ExchangeableBasis):
+    """Average over distinct indices, keeping unmarked slots in the same permutation."""
+
+    lifted_hook: Optional["HookDecomposition"] = None
+
+    @staticmethod
+    def needs_lifting(proof: "HookDecomposition") -> bool:
+        return any(_schur_needs_lifting(m, j) for m, j, _ in proof.second_differences)
+
+    def prove(self) -> Optional["Expr"]:
+        """Try original-degree proofs and save a lifted Schur proof for later."""
+        d = self.coeff.total_degree()
+        projection = project_partitions(self.coeff, self.terms.items(), d, length=min(d, len(self.xs)))
+        hook = projection.split(self.coeff) if projection is not None else None
+        if hook is not None:
+            if not self.needs_lifting(hook):
+                return self.render_hook(hook)
+            self.lifted_hook = hook
+        return self.prove_pairs()
+
+    def coordinates(self) -> "Terms":
+        return dict(orbit_terms(self.coeff))
+
+    def weight(self, parts: "Parts", start: int) -> "Expr":
+        return Mul(*(x**k for x, k in zip(self.xs[start:], parts)))
+
+    def positive(self, terms: "Terms") -> "Expr":
+        seed = Add(*(self.coeff.to_sympy(v)*self.weight(p, 0) for p, v in terms.items()))
+        return permutation_average(seed, self.xs)
+
+    def pair_average(self, seed: "Expr", diagonal: "Expr") -> "Expr":
+        return permutation_average(seed, self.xs)
+
+    def render_hook(self, proof: "HookDecomposition") -> "Expr":
+        result = self.render_dominance(proof.transfers, proof.positive)
+        if proof.second_differences:
+            result += _schur_sum(self.coeff, proof.second_differences)
+        return result
+
+
+def _schur_needs_lifting(m: int, j: int) -> bool:
+    return m != 2 and (m != 1 or j == 0)
+
+
+def _schur_sum(coeff: "Coeff", schur_terms: "HookSecondDifferences") -> "Expr":
+    """Certify a positive combination of complement-weighted Schur sums using one variance.
+
+    Each triple `(m, j, value)` weights an average over triples of slots `T`. Each
+    summand is a ternary Schur form of exponent `m` in the three slots of `T`,
+    weighted by the elementary symmetric polynomial of degree `j` outside `T`.
+    Transfer this weight to the complement of a single marked vertex `a`.
+    The transfer difference uses two disjoint squared edges. Multiplying the
+    marked-vertex sum by the variance gives squares with roots `(a-b)*(a-c)`
+    and `(b-c)*sum(a-x for x outside T)`. The triple Vandermonde square is
+    weighted by a second divided difference. For a power `m` this is the complete
+    homogeneous polynomial of degree `m-2`. Expanding the elementary complement
+    gives the three terms in `divided`. The middle term's monomial coefficients
+    are their support sizes minus one.
+
+    Examples
+    --------
+    :: gens = [a,b,c,d,e], sym = "sym", ineqs = [a,b,c,d,e]
+
+    => s(a)s(a7)-2s(ab)s(a6)+s(abc)s(a5)
+
+    => s(3a5b5-2a4b4c2)
+
+    => s(a6-2a5b+a4bc+a2b2c2-a2b2cd)
+
+    => 5(a4+b4+c4+d4+e4)3-(a3+b3+c3+d3+e3)4
+
+    :: gens = [a,b,c,d], sym = "sym", ineqs = [a,b,c,d]
+
+    => 16(a6+b6+c6+d6)-8(a5+b5+c5+d5)(a+b+c+d)+(a4+b4+c4+d4)(a+b+c+d)2+(2-sqrt(3))(4(a3+b3+c3+d3)2-(a2+b2+c2+d2)3)
+
+    :: gens = [a,b,c,d,e,f], sym = "sym", ineqs = [a,b,c,d,e,f]
+
+    => 3125(a6+b6+c6+d6+e6+f6-6abcdef)-(a+b+c+d+e+f)6+46656abcdef
+    """
+    n = coeff.nvars
+    N = n-1
+    ring = coeff.ring
+    xs = ring.gens
+    a, b, c = xs[:3]
+
+    @lru_cache(None)
+    def elementary(start: int, j: int) -> "PolyElement":
+        return _elementary(ring, xs[start:], j)
+
+    @lru_cache(None)
+    def complete(size: int, m: int) -> "PolyElement":
+        if m < 0:
+            return ring.zero
+        padding = (0,)*(n-size)
+        powers = generate_partitions(size, m, equal=True)
+        return ring.from_dict(dict.fromkeys((p+padding for p in powers), coeff.domain.one))
+
+    native: Dict["PolyElement", "PolyElement"] = {}
+    lifted: Dict["PolyElement", "PolyElement"] = {}
+    def add(
+        table: Dict["PolyElement", "PolyElement"],
+        root: "PolyElement",
+        weight: "PolyElement",
+        stabilizer: int,
+    ) -> None:
+        if weight:
+            table[root] = table.get(root, coeff.ring.zero) + weight.quo_ground(stabilizer)
+
+    for m, j, value in schur_terms:
+        scale = value*(2*factorial(j)*factorial(n-3-j))/factorial(n)
+        outside = elementary(3, j)
+        if not _schur_needs_lifting(m, j):
+            if m == 1:
+                # Sum the four-variable identity over the fourth slot.
+                add(native, a-b, scale*a*b*elementary(2, j-1)*(n-j-1)*(n-j-2),
+                    4*j*factorial(n-2))
+                add(native, (a-b)*(c-xs[3]), scale*elementary(4, j-1), 8*j*factorial(n-4))
+            else:
+                add(native, (a-b)*(a+b-c), scale*outside, 4*factorial(n-3))
+            continue
+        # Transfer the complement weight to the single marked vertex a.
+        # The transfer error is a positive block on two disjoint edges.
+        den = N*(N-1)
+        single = scale*(N-j)*(N-j-1)/den
+        weight = single*a**m*elementary(1, j)
+        add(lifted, (a-b)*(a-c), N*weight, 2*factorial(n-3))
+        add(lifted, (b-c)*sum((a-x for x in xs[3:]), ring.zero), weight, 4*factorial(n-3))
+        divided = outside*complete(3, m-2)
+        if j:
+            middle = (a+b+c)*complete(3, m-2)-complete(3, m-1)
+            divided += elementary(3, j-1)*middle + elementary(3, j-2)*a*b*c*complete(3, m-3)
+            edge = ((2*N-j-1)*elementary(4, j-1)*complete(2, m-1)
+                    + (N-j-1)*elementary(4, j-2)*a*b*complete(2, m-2))
+            add(native, (a-b)*(c-xs[3]), scale*edge, 8*den*factorial(n-4))
+        add(lifted, (a-b)*(a-c)*(b-c), N*single*divided, 6*factorial(n-3))
+
+    def render(table: Dict["PolyElement", "PolyElement"]) -> "Expr":
+        return Add(*(SymmetricSum(weight.as_expr()*root.as_expr().factor()**2, coeff.gens, evaluate=False)
+                     for root, weight in table.items()))
+
+    result = render(native)
+    if lifted:
+        variance_sum = SymmetricSum((coeff.gens[0]-coeff.gens[1])**2, coeff.gens, evaluate=False)
+        result += 2*factorial(n-2)*render(lifted)/variance_sum
+    return result
