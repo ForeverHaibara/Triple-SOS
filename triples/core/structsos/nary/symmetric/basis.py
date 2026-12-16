@@ -5,23 +5,85 @@ Dominance transfers have zero diagonal. More general bivariate forms may
 have a surviving diagonal, which must be included for independent draws.
 """
 from abc import ABC, abstractmethod
+from functools import reduce
 from itertools import combinations
 from math import factorial
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from sympy import Add, S
+from sympy import Add, S, prod
+from sympy.utilities.iterables import partitions
 
-from ..majorization import project_partition_chain, project_partitions, unit_transfers
+from ..majorization import (
+    difference_coordinates, project_hook, project_partition_chain, split_differences, unit_transfers,
+)
 from ...bivariate import homogenize_pair_squares, pair_coordinates
 from ...univariate import adjacent_squares
 from .....utils.expressions import SymmetricSum
 
 if TYPE_CHECKING:
     from sympy import Expr
+    from sympy.polys.rings import PolyElement, PolyRing
 
-    from .coordinates import Parts, Terms
-    from ..majorization import HookDecomposition, HookSecondDifferences, Projection
+    from ..majorization import Differences, Move, Parts, Projection, Terms, Transfers
     from .....utils.expressions import Coeff
+
+
+def orbit_terms(orbits: "Coeff") -> Iterator[Tuple["Parts", Any]]:
+    """Yield orbit exponents restricted to the slots with positive powers."""
+    for powers, value in orbits.items():
+        if powers and powers[-1] == 0:
+            powers = powers[:powers.index(0)]
+        yield powers, value
+
+
+def orbit_coeffs(coeff: "Coeff") -> "Coeff":
+    """Store each permutation average's coefficient under its sorted exponents.
+
+    The exponent tuples keep one slot per generator. The resulting `Coeff`
+    records a coefficient vector in the orbit basis. For nonsymmetric
+    input this represents its permutation average.
+    """
+    result = coeff.ring.zero
+    zero = coeff.domain.zero
+    for powers, value in coeff.items():
+        key = tuple(sorted(powers, reverse=True))
+        result[key] = result.get(key, zero) + value
+    result.strip_zero()
+    return coeff.from_rep(result)
+
+
+def elementary(ring: "PolyRing", monomials: Sequence["PolyElement"], degree: int) -> "PolyElement":
+    """Build the elementary symmetric polynomial of the given unit monomials.
+
+    >>> from sympy.polys.rings import ring
+    >>> R, a, b, c, d = ring("a,b,c,d", "QQ")
+    >>> elementary(R, (a, c, d), 2)
+    a*c + a*d + c*d
+    >>> elementary(R, (a*b, c*d), 2)
+    a*b*c*d
+    >>> elementary(R, (), 0) == R.one and elementary(R, (), 1) == R.zero
+    True
+    """
+    if not 0 <= degree <= len(monomials):
+        return ring.zero
+    if degree == 0:
+        return ring.one
+    one = ring.domain.one
+    terms: Dict[Parts, Any] = {}
+    for subset in combinations((next(iter(monomial)) for monomial in monomials), degree):
+        powers = reduce(ring.monomial_mul, subset)
+        terms[powers] = terms.get(powers, ring.domain.zero) + one
+    return ring.from_dict(terms)
+
+
+def mean_power_counts(n: int, degree: int) -> Iterator[Tuple["Parts", int]]:
+    """Count ordered draws for each orbit of (x_1 + ... + x_n)**degree."""
+    n_factorial, degree_factorial = factorial(n), factorial(degree)
+    for parts in partitions(degree, m=n):
+        key = tuple(p for p in sorted(parts, reverse=True) for _ in range(parts[p]))
+        orders = degree_factorial // prod(factorial(p)**count for p, count in parts.items())
+        placements = n_factorial // (factorial(n-len(key))*prod(map(factorial, parts.values())))
+        yield key+(0,)*(n-len(key)), orders*placements
 
 
 def permutation_average(seed: "Expr", xs: Sequence["Expr"]) -> "Expr":
@@ -63,8 +125,8 @@ def decompose_pairs(
     completion. Python integer inputs are also accepted.
 
     >>> terms = {(4,): 1, (3, 1): -4, (2, 2): 3}
-    >>> (values, moves, positive), m, tail, squares = decompose_pairs(terms)
-    >>> values == [1, -4, 3] and (m, tail, moves, positive) == (4, (), [], {})
+    >>> (values, moves, remainder), m, tail, squares = decompose_pairs(terms)
+    >>> values == [1, -4, 3] and (m, tail, moves, remainder) == (4, (), [], {})
     True
     >>> squares == [(2, 1, 0)]
     True
@@ -102,7 +164,7 @@ class ExchangeableBasis(ABC):
         self.coeff = coeff
         self.xs = coeff.gens
         self._terms: Optional["Terms"] = None
-        self.lifted_hook: Optional["HookDecomposition"] = None
+        self.lifted_hook: Optional[Tuple[int, "Differences", List["Move"], "Terms"]] = None
 
     @property
     def terms(self) -> "Terms":
@@ -120,18 +182,22 @@ class ExchangeableBasis(ABC):
         """Weight of the remaining exponents following start marked slots."""
 
     @abstractmethod
-    def positive(self, terms: "Terms") -> "Expr":
-        """Average the positive summands."""
+    def render_remainder(self, terms: "Terms") -> "Expr":
+        """Average the unmatched terms."""
 
     @abstractmethod
     def pair_average(self, seed: "Expr", diagonal: "Expr") -> "Expr":
-        """Average a two-slot seed, given its independent equal-index contribution."""
+        """Average a two-slot seed and its value on equal indices.
+
+        Both seeds already include the tail. Keeping the diagonal separate
+        avoids substituting into symmetric factors such as the mean.
+        """
 
     def render_dominance(
-        self, transfers: Dict[Tuple[int, int, "Parts"], Any], positive: "Terms",
+        self, transfers: "Transfers", remainder: "Terms",
     ) -> "Expr":
-        """Average the positive summands and collect common pair squares."""
-        result = self.positive(positive) if positive else S.Zero
+        """Average the remainder and collect pair squares from the transfers."""
+        result = self.render_remainder(remainder) if remainder else S.Zero
         if transfers:
             a, b = self.xs[:2]
             pairs = []
@@ -143,42 +209,64 @@ class ExchangeableBasis(ABC):
         return result
 
     @staticmethod
-    def needs_lifting(proof: "HookDecomposition") -> bool:
+    def needs_lifting(degree: int, differences: "Differences") -> bool:
         """Whether to postpone this certificate in favor of the original degree."""
         return False
 
     @abstractmethod
-    def render_hook_seconds(self, terms: "HookSecondDifferences") -> "Expr":
-        """Certify the second differences in this sampling model."""
+    def render_differences(self, degree: int, differences: "Differences") -> "Expr":
+        """Certify hook differences of order at least two in this sampling model."""
 
-    def render_hook(self, proof: "HookDecomposition") -> "Expr":
-        result = self.render_dominance(proof.transfers, proof.positive)
-        if proof.second_differences:
-            result += self.render_hook_seconds(proof.second_differences)
+    def render_hook(
+        self, degree: int, differences: "Differences",
+        moves: Iterable["Move"] = (), remainder: Optional["Terms"] = None,
+    ) -> "Expr":
+        """Merge orders zero and one with the off-chain terms at rendering time."""
+        transfers = unit_transfers(moves)
+        rest = dict(remainder) if remainder else {}
+        higher = []
+        for order, j, value in differences:
+            if order == 0:
+                hook = (degree-j,) + (1,)*j
+                rest[hook] = rest.get(hook, 0) + value
+            elif order == 1:
+                key = (degree-j, 0, (1,)*j)
+                transfers[key] = transfers.get(key, 0) + value
+            else:
+                higher.append((order, j, value))
+        result = self.render_dominance(transfers, rest)
+        if higher:
+            result += self.render_differences(degree, higher)
         return result
 
     def prove_signed_hook(self, coordinates: Sequence[Any]) -> Optional["Expr"]:
-        """Optional stronger test when the discrete difference test fails."""
+        """Try a stronger test on the second differences and final first difference."""
         return None
 
     def _prove_hook(
         self, terms: "Terms", degree: int, *, length: Optional[int] = None, allow_multipliers: bool = True,
     ) -> Optional["Expr"]:
-        """Project once and reuse the dominance moves for either chain test."""
+        """Project once, then test the chain by convexity or a stronger criterion."""
         ordered = ((p, self.coeff.wrap(v)) for p, v in terms.items())
-        projection = project_partitions(ordered, degree, length=length)
+        projection = project_hook(ordered, degree, length=length)
         if projection is None:
             return None
-        proof = projection.split()
-        if proof is None:
-            chain = self.prove_signed_hook(projection.coordinates)
+        values, moves, remainder = projection
+        coordinates = difference_coordinates(values, 2)
+        differences = split_differences(coordinates, 2)
+        if differences is None:
+            surplus = coordinates.pop()
+            if not (surplus >= 0) or not coordinates:
+                return None
+            chain = self.prove_signed_hook(coordinates)
             if chain is None:
                 return None
-            return self.render_hook(projection.base()) + chain
-        if not allow_multipliers and self.needs_lifting(proof):
-            self.lifted_hook = proof
+            differences = [(0, len(coordinates), surplus)] if surplus else []
+            return self.render_hook(degree, differences, moves, remainder) + chain
+        if not allow_multipliers and self.needs_lifting(degree, differences):
+            self.lifted_hook = degree, differences, moves, remainder
             return None
-        return self.render_hook(proof)
+        return self.render_hook(degree, differences, moves, remainder)
 
     def prove_pairs(self, budget: int = 100000) -> Optional["Expr"]:
         """Try G[j] indexed by (m-j, j, tail), from the axis to balance."""
@@ -188,11 +276,12 @@ class ExchangeableBasis(ABC):
         proof = decompose_pairs(ordered, budget)
         if proof is None:
             return None
-        (values, moves, positive), m, tail, blocks = proof
-        base = self.render_dominance(unit_transfers(moves), positive)
+        (values, moves, remainder), m, tail, blocks = proof
+        base = self.render_dominance(unit_transfers(moves), remainder)
         a, b = self.xs[:2]
         pair = homogenize_pair_squares(blocks, m, a, b, self.coeff.to_sympy)
-        seed = self.weight(tail, 2)*pair/2
+        weight = self.weight(tail, 2)
+        seed = weight*pair/2
         surplus = sum(values)
-        diagonal = self.coeff.to_sympy(surplus)*self.weight((m,)+tail, 0) if surplus else S.Zero
+        diagonal = self.coeff.to_sympy(surplus)*weight*a**m if surplus else S.Zero
         return base + self.pair_average(seed, diagonal)

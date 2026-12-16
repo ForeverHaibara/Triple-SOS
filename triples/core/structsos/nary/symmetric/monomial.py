@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 from sympy import Add, Mul
 
-from .basis import ExchangeableBasis, permutation_average
-from .coordinates import elementary as _elementary, extract_common_parts, orbit_terms
+from .basis import ExchangeableBasis, elementary as _elementary, orbit_terms, permutation_average
+from ..majorization import extract_common_parts
 from .....utils.expressions import SymmetricSum
 from .....utils.monomials import generate_partitions
 
@@ -14,8 +14,7 @@ if TYPE_CHECKING:
     from sympy import Expr
     from sympy.polys.rings import PolyElement
 
-    from .coordinates import Parts, Terms
-    from ..majorization import HookDecomposition, HookSecondDifferences
+    from ..majorization import Differences, Parts, Terms
     from .....utils.expressions import Coeff
 
 
@@ -23,8 +22,8 @@ class MonomialBasis(ExchangeableBasis):
     """Average over distinct indices, keeping unmarked slots in the same permutation."""
 
     @staticmethod
-    def needs_lifting(proof: "HookDecomposition") -> bool:
-        return any(_schur_needs_lifting(m, j) for m, j, _ in proof.second_differences)
+    def needs_lifting(degree: int, differences: "Differences") -> bool:
+        return any(k == 2 and _schur_needs_lifting(degree-j-k, j) for k, j, _ in differences)
 
     def prove(self) -> Optional["Expr"]:
         """Try original-degree proofs and save a lifted Schur proof for later."""
@@ -65,26 +64,26 @@ class MonomialBasis(ExchangeableBasis):
     def weight(self, parts: "Parts", start: int) -> "Expr":
         return Mul(*(x**k for x, k in zip(self.xs[start:], parts)))
 
-    def positive(self, terms: "Terms") -> "Expr":
+    def render_remainder(self, terms: "Terms") -> "Expr":
         seed = Add(*(self.coeff.to_sympy(v)*self.weight(p, 0) for p, v in terms.items()))
         return permutation_average(seed, self.xs)
 
     def pair_average(self, seed: "Expr", diagonal: "Expr") -> "Expr":
         return permutation_average(seed, self.xs)
 
-    def render_hook_seconds(self, terms: "HookSecondDifferences") -> "Expr":
-        return _schur_sum(self.coeff, terms)
+    def render_differences(self, degree: int, differences: "Differences") -> "Expr":
+        return _schur_sum(self.coeff, degree, differences)
 
 
 def _schur_needs_lifting(m: int, j: int) -> bool:
     return m != 2 and (m != 1 or j == 0)
 
 
-def _schur_sum(coeff: "Coeff", schur_terms: "HookSecondDifferences") -> "Expr":
+def _schur_sum(coeff: "Coeff", degree: int, differences: "Differences") -> "Expr":
     """Certify a positive combination of complement-weighted Schur sums using one variance.
 
-    Each triple `(m, j, value)` weights an average over triples of slots `T`. Each
-    summand is a ternary Schur form of exponent `m` in the three slots of `T`,
+    Each triple `(2, j, value)` weights an average over triples of slots `T`. Each
+    summand is a ternary Schur form of exponent `m = degree-j-2` in the three slots of `T`,
     weighted by the elementary symmetric polynomial of degree `j` outside `T`.
     Transfer this weight to the complement of a single marked vertex `a`.
     The transfer difference uses two disjoint squared edges. Multiplying the
@@ -144,7 +143,10 @@ def _schur_sum(coeff: "Coeff", schur_terms: "HookSecondDifferences") -> "Expr":
         if weight:
             table[root] = table.get(root, coeff.ring.zero) + weight.quo_ground(stabilizer)
 
-    for m, j, value in schur_terms:
+    for order, j, value in differences:
+        if order != 2:
+            raise ValueError("Schur sums require second differences")
+        m = degree-j-2
         scale = coeff.unwrap(value)*(2*factorial(j)*factorial(n-3-j))/factorial(n)
         outside = elementary(3, j)
         if not _schur_needs_lifting(m, j):

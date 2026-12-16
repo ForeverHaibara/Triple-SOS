@@ -9,9 +9,9 @@ from typing import (
 from sympy import Add, Mul, prod
 from sympy.utilities.iterables import multiset_permutations
 
-from .majorization import split_hook
-from .symmetric import MomentBasis, MonomialBasis
-from .symmetric.coordinates import (
+from .majorization import split_differences
+from .symmetric import MonomialBasis, prove_moments
+from .symmetric.basis import (
     elementary as _elementary, mean_power_counts, orbit_coeffs as _orbit_coeffs, orbit_terms,
 )
 from .symmetric.edge import edge_derivative_quotient, integrate_layers, mean_weight_layers
@@ -907,11 +907,15 @@ def _face_candidates(
     if shape == (n-1, 1) and degree > 2:
         coordinates = _hook_axis_coordinates(orbits, w)
         if coordinates is not None:
-            split = split_hook([orbits.wrap(v) for v in coordinates], degree)
-            if split is not None:
-                if allow_multipliers or not MonomialBasis.needs_lifting(split):
-                    block = _hook_orbits_from_coordinates(orbits, coordinates)
-                    yield _FaceLift(block, partial(MonomialBasis(orbits).render_hook, split))
+            # The axis quotient already gives second differences and
+            # the final first difference. Its diagonal surplus is zero.
+            row = [orbits.wrap(v) for v in coordinates] + [orbits.wrap(orbits.domain.zero)]
+            differences = split_differences(row, 2)
+            if differences is not None and (
+                allow_multipliers or not MonomialBasis.needs_lifting(degree, differences)
+            ):
+                block = _hook_orbits_from_coordinates(orbits, coordinates)
+                yield _FaceLift(block, partial(MonomialBasis(orbits).render_hook, degree, differences))
 
     if k >= 2 and any(next(iter(w))):
         capacity = max(orbits.rep)[0]
@@ -1247,15 +1251,16 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
 
     monomials = MonomialBasis(orbits)
     if degree > 3:
-        for basis in (monomials, MomentBasis(orbits)):
-            solution = basis.prove()
-            if solution is not None:
-                return solution
+        solution = monomials.prove()
+        if solution is None:
+            solution = prove_moments(orbits)
+        if solution is not None:
+            return solution
         if monomials.lifted_hook is not None:
             solution = _sweep(orbits, allow_multipliers=False)
             if solution is not None:
                 return solution
-            return monomials.render_hook(monomials.lifted_hook)
+            return monomials.render_hook(*monomials.lifted_hook)
 
     solution = _sweep(orbits)
     if solution is None:

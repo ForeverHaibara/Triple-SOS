@@ -7,27 +7,49 @@ remaining chain can be tested by discrete convexity or a stronger
 criterion specific to the chosen basis. Supply ordered scalar weights
 throughout, with no conversion to or from polynomial coefficients.
 """
+from collections import Counter
 from functools import lru_cache
 from itertools import accumulate
 from typing import (
-    Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, TypeVar
+    Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar
 )
 
 _U = TypeVar('_U')
 _V = TypeVar('_V')
-_Parts = Tuple[int, ...]
-_Weights = Dict[_Parts, Any]
+Parts = Tuple[int, ...]
+Terms = Dict[Parts, Any]
 # A dominance comparison can stand for many unit transfers.
-_Move = Tuple[_Parts, _Parts, Any]
+Move = Tuple[Parts, Parts, Any]
 # (i, j, tail) records the unit transfer (i, j) -> (i-1, j+1).
-_Transfers = Dict[Tuple[int, int, _Parts], Any]
-# (m, j, value) encodes value times the second difference at H_(j+1),
-# with m = d-j-2 the exponent of the marked variable.
-HookSecondDifferences = List[Tuple[int, int, Any]]
-
-
-# Chain coefficients, weighted comparisons and leftover positive terms.
+Transfers = Dict[Tuple[int, int, Parts], Any]
+# (order, index, weight) denotes weight * D**order G[index].
+Differences = List[Tuple[int, int, Any]]
+# Raw chain coefficients, comparisons and unmatched supply.
 Projection = Tuple[List[Any], List[Tuple[_U, _U, Any]], Dict[_U, Any]]
+
+
+def extract_common_parts(terms: Terms) -> Tuple[Parts, Terms]:
+    """Remove the multiset intersection from all partitions, preserving dominance.
+
+    A common part is a factor for independent draws and a fixed slot for
+    distinct draws. The caller supplies the corresponding averaging rule.
+
+    >>> extract_common_parts({(5, 2): 1, (4, 2, 1): -2, (3, 2, 1, 1): 1})
+    ((2,), {(5,): 1, (4, 1): -2, (3, 1, 1): 1})
+    """
+    if len(terms) < 2:
+        return (), terms
+    parts = iter(terms)
+    common = Counter(next(parts))
+    for key in parts:
+        common &= Counter(key)
+        if not common:
+            return (), terms
+
+    def quotient(key: Parts) -> Parts:
+        return tuple(sorted((Counter(key)-common).elements(), reverse=True))
+
+    return tuple(common.elements()), {quotient(key): v for key, v in terms.items()}
 
 
 def max_weight_bipartite_flow(
@@ -178,21 +200,82 @@ def split_nonnegative_sequence(values: Sequence[Any]) -> Optional[Tuple[List[Any
     return steps, gaps
 
 
+def split_differences(
+    coordinates: Sequence[Any], order: int,
+) -> Optional[Differences]:
+    """Decompose the output of difference_coordinates into nonnegative differences.
+
+    A triple (k, j, w) denotes w * D**k G[j] with D G[j] = G[j] - G[j+1].
+    Requires all orders from zero through the requested order to be valid.
+    At each level, join the right boundary of the next lower order and
+    use suffix minima to keep as little weight as possible at this level.
+    Return None if a required sign cannot be established.
+
+    >>> row = difference_coordinates([2, -4, 3, -1], 3)
+    >>> split_differences(row, 3)
+    [(2, 0, 2), (1, 2, 1)]
+    >>> split_differences([1, -1], 1) is None
+    True
+    """
+    if order < 0:
+        raise ValueError("Difference order must be nonnegative")
+    order = min(order, max(0, len(coordinates)-1))
+    end = len(coordinates)-order
+    row = list(coordinates[:end])
+    result: Differences = []
+    for k in range(order, 0, -1):
+        row.append(coordinates[end])
+        end += 1
+        split = split_nonnegative_sequence(row)
+        if split is None:
+            return None
+        row, gaps = split
+        result.extend((k, j, v) for j, v in enumerate(gaps) if v)
+    if not order and not all(v >= 0 for v in row):
+        return None
+    result.extend((0, j, v) for j, v in enumerate(row) if v)
+    return result
+
+
+def extract_even_differences(values: Sequence[Any]) -> Tuple[int, List[Any]]:
+    """Factor a chain combination into an even difference and a shorter row.
+
+    Return (k, row) such that sum(values[j]*G[j]) = sum(row[j]*D**k G[j]).
+    Equivalently factor (1-t)**k from the generating polynomial. Both
+    boundary coefficients must vanish exactly at each double summation.
+    No signs or division are needed, including for a chain with unknown
+    odd differences.
+
+    >>> extract_even_differences([1, -4, 6, -4, 1])
+    (4, [1])
+    >>> extract_even_differences([1, -3, 3, -1])
+    (2, [1, -1])
+    """
+    row = list(values)
+    while len(row) >= 3:
+        reduced = difference_coordinates(row, 2)
+        if reduced[-1] or reduced[-2]:
+            break
+        row = reduced[:-2]
+    return len(values)-len(row), row
+
+
 def project_chain(
     terms: Iterable[Tuple[_U, Any]], chain: Sequence[_U], dominates: Callable[[_U, _U], bool],
 ) -> Optional[Projection[_U]]:
     """Project weights on a finite poset onto a strictly descending chain.
 
     Supply distinct hashable keys, comparable scalar weights, and a reflexive
-    order relation. Return (values, moves, positive) representing the input as
+    order relation. Return (values, moves, remainder) representing the input as
     ```
         sum(values[j]*G[j]) + sum(w*(u-v) for u,v,w in moves)
-        + sum(w*u for u,w in positive.items()).
+        + sum(w*u for u,w in remainder.items()).
     ```
-    Every move has u >= v and w >= 0. All prefixes of values are maximized
-    simultaneously. Thus any chain test closed under adding adjacent differences
-    and the final element may reuse this projection. Return None on an unmet
-    demand or an indeterminate comparison.
+    The remainder is unmatched supply. Every move has u >= v and w >= 0.
+    All prefix sums of values are maximized simultaneously. Any chain test
+    closed under adding adjacent differences and the final element may
+    reuse this projection. Return None on an unmet demand or an
+    indeterminate comparison.
 
     >>> project_chain([(12, 3), (2, -1)], [6, 3, 1], lambda a, b: a % b == 0)
     ([2, 0, 0], [(12, 6, 3), (6, 2, 1)], {})
@@ -249,11 +332,11 @@ def _project(
             demand[v] -= w
             moves.append((u, v, w))
 
-    positive: Dict[_U, Any] = {}
+    remainder: Dict[_U, Any] = {}
     for u, w in supply.items():
         if w:
             if p[u] == length:
-                positive[u] = w
+                remainder[u] = w
             else:
                 values[p[u]] += w
                 moves.append((u, at(p[u]), w))
@@ -263,37 +346,37 @@ def _project(
                 return None
             values[q[v]] -= w
             moves.append((at(q[v]), v, w))
-    return values, moves, positive
+    return values, moves, remainder
 
 
-def _partition_order() -> Callable[[_Parts, _Parts], bool]:
+def _partition_order() -> Callable[[Parts, Parts], bool]:
     """Cache prefix sums only for the lifetime of a single projection."""
     @lru_cache(None)
-    def prefixes(u: _Parts) -> _Parts:
+    def prefixes(u: Parts) -> Parts:
         return tuple(accumulate(u))
 
-    def dominates(u: _Parts, v: _Parts) -> bool:
+    def dominates(u: Parts, v: Parts) -> bool:
         return all(x >= y for x, y in zip(prefixes(u), prefixes(v)))
 
     return dominates
 
 
 def project_partition_chain(
-    terms: Iterable[Tuple[_Parts, Any]], chain: Sequence[_Parts],
-) -> Optional[Projection[_Parts]]:
+    terms: Iterable[Tuple[Parts, Any]], chain: Sequence[Parts],
+) -> Optional[Projection[Parts]]:
     """Project comparable weights on equal-degree partitions ordered by dominance."""
     return project_chain(terms, chain, _partition_order())
 
 
-def unit_transfers(moves: Iterable[_Move]) -> _Transfers:
+def unit_transfers(moves: Iterable[Move]) -> Transfers:
     """Expand comparisons only after the residual chain has a proof."""
-    transfers: _Transfers = {}
+    transfers: Transfers = {}
     for high, low, value in moves:
         _transfer(transfers, high, low, value)
     return transfers
 
 
-def _transfer(transfers: _Transfers, high: _Parts, low: _Parts, weight: Any) -> None:
+def _transfer(transfers: Transfers, high: Parts, low: Parts, weight: Any) -> None:
     """Move surplus units to successive deficits of a dominated partition.
 
     >>> transfers = {}
@@ -315,114 +398,32 @@ def _transfer(transfers: _Transfers, high: _Parts, low: _Parts, weight: Any) -> 
             slots[j] += 1
 
 
-class HookDecomposition(NamedTuple):
-    """Unit transfers, weighted hook second differences and positive terms."""
-    transfers: _Transfers
-    second_differences: HookSecondDifferences
-    positive: _Weights
+def project_hook(
+    terms: Iterable[Tuple[Parts, Any]], degree: int, *, length: Optional[int] = None,
+) -> Optional[Projection[Parts]]:
+    """Project onto H[j] = (degree-j, 1, ..., 1) with j ones.
 
-
-class HookProjection(NamedTuple):
-    """Certified terms plus a signed combination of hook differences.
-
-    The last hook's surplus is already in `positive`. The remaining
-    coordinates multiply C_1, ..., C_(L-2), D_(L-1) in that order. They
-    are the two prefix sums of the hook coefficients, omitting the last
-    hook. Keeping them signed lets other chain tests reuse the matching.
-    """
-    degree: int
-    moves: List[_Move]
-    positive: _Weights
-    coordinates: Tuple[Any, ...]
-
-    def base(self) -> HookDecomposition:
-        """Return the terms outside the chain for a separate chain proof."""
-        return HookDecomposition(unit_transfers(self.moves), [], self.positive)
-
-    def split(self) -> Optional[HookDecomposition]:
-        """Complete the projection using monotonicity and convexity."""
-        chain = split_hook(self.coordinates, self.degree)
-        if chain is None:
-            return None
-        for high, low, value in self.moves:
-            _transfer(chain.transfers, high, low, value)
-        return HookDecomposition(chain.transfers, chain.second_differences, self.positive)
-
-
-def split_hook(coordinates: Sequence[Any], degree: int) -> Optional[HookDecomposition]:
-    """Express a hook combination using nonnegative first and second differences.
-
-    For hook terms H_1, ..., H_L in either basis, set D_s = H_s-H_(s+1)
-    and C_s = D_s-D_(s+1). The input lists coefficients in
-    the basis `C_1, ..., C_(L-2), D_(L-1)`. Suffix minima give the cumulative
-    coefficients of `D_s` and minimize the coefficients of `C_s`. Pass
-    the reduced degree if a common factor has already been extracted.
-
-    The coordinates `(3, 1, 2)` give `D_1 + D_3 + 2*C_1` in degree four.
-
-    >>> transfers, second_differences, _ = split_hook([3, 1, 2], 4)
-    >>> transfers == {(4, 0, ()): 1, (2, 0, (1, 1)): 1}
-    True
-    >>> second_differences == [(2, 0, 2)]
-    True
-    """
-    split = split_nonnegative_sequence(coordinates)
-    if split is None:
-        return None
-    steps, gaps = split
-    transfers: _Transfers = {}
-    second_differences: HookSecondDifferences = []
-    for j, (step, second_difference) in enumerate(zip(steps, gaps)):
-        if step:
-            transfers[degree-j, 0, (1,)*j] = step
-        if second_difference:
-            second_differences.append((degree-j-2, j, second_difference))
-    return HookDecomposition(transfers, second_differences, {})
-
-
-def project_partitions(
-    terms: Iterable[Tuple[_Parts, Any]], degree: int, *, length: Optional[int] = None,
-) -> Optional[HookProjection]:
-    """Project onto the hook chain by unit transfers and positive summands.
-
-    The matching maximizes the coefficient of each D_k simultaneously.
-    It works for any chain test closed under adding nonnegative multiples
-    of D_k. Set `degree` after removing any common factors. The chain
-    has full length unless the basis limits the number of slots.
-
-    Supply comparable weights and distinct partitions with positive
-    parts in descending order. Here C_1 is combined with a single transfer from 222 to 2211.
+    Equivalent to project_partition_chain on the first length hooks.
+    The largest part and the number of parts locate both endpoints
+    without scanning the chain. Return the full signed row, including
+    its diagonal surplus, for the caller's choice of chain test.
 
     >>> terms = {(6,): 1, (5, 1): -2, (4, 1, 1): 1, (2, 2, 2): 1, (2, 2, 1, 1): -1}
-    >>> result = project_partitions(terms.items(), 6, length=5).split()
-    >>> result.second_differences == [(4, 0, 1)] and result.transfers == {(2, 0, (2, 2)): 1}
-    True
-
-    Projection can succeed even if the remaining hook fails the difference test.
-
-    >>> terms = {(3, 1, 1, 1): 1, (2, 2, 2): -1}
-    >>> project_partitions(terms.items(), 6, length=5).split() is None
-    True
+    >>> values, moves, remainder = project_hook(terms.items(), 6, length=5)
+    >>> values, unit_transfers(moves), remainder
+    ([1, -2, 1, 0, 0], {(2, 0, (2, 2)): 1}, {})
+    >>> split_differences(difference_coordinates(values, 2), 2)
+    [(2, 0, 1)]
     """
     if length is None:
         length = degree
     if not 1 <= length <= degree:
         return None
 
-    def at(j: int) -> _Parts:
+    def at(j: int) -> Parts:
         return (degree-j,) + (1,)*j
 
-    def bounds(u: _Parts) -> Tuple[int, int]:
+    def bounds(u: Parts) -> Tuple[int, int]:
         return min(degree-u[0], length), min(len(u), length)-1
 
-    projection = _project(terms, length, at, bounds, _partition_order())
-    if projection is None:
-        return None
-    hooks, moves, positive = projection
-    coordinates = difference_coordinates(hooks, 2)
-    surplus = coordinates.pop()
-    if not (surplus >= 0):
-        return None
-    if surplus:
-        positive[at(length-1)] = surplus
-    return HookProjection(degree, moves, positive, tuple(coordinates))
+    return _project(terms, length, at, bounds, _partition_order())

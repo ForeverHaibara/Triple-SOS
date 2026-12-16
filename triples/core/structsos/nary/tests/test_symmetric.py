@@ -8,9 +8,12 @@ from sympy import Poly, QQ, RR, prod, sqrt, symbols
 from .....utils.expressions import Coeff
 from .....utils.text_process import expand_poly
 from ....preprocess.signs import sign_sos
-from ..majorization import project_partitions
-from ..symmetric import MomentBasis, MonomialBasis, moment
-from ..symmetric.coordinates import orbit_coeffs, power_sum_relations, recover_moment_hook, weighted_coordinates
+from ..majorization import difference_coordinates, project_hook, split_differences
+from ..symmetric import MonomialBasis, moment, prove_moments
+from ..symmetric.basis import orbit_coeffs
+from ..symmetric.moment import (
+    PowerSumBasis, SquaredDeviationMoments, deviation_coordinates, power_sum_relations, recover_moment_hook,
+)
 from ..symmetric.edge import _pair_derivative_quotient, integrate_layers, mean_weight_layers
 
 
@@ -25,10 +28,29 @@ def test_pair_average(odd, independent):
     pairs = [seed(a, b) for a in xs for b in xs if independent or a != b]
     poly = Poly(sum(pairs)/len(pairs), *xs, domain=QQ)
     orbits = orbit_coeffs(Coeff(poly))
-    basis = MomentBasis(orbits) if independent else MonomialBasis(orbits)
+    basis = PowerSumBasis(orbits) if independent else MonomialBasis(orbits)
     assert basis.prove_pairs(budget=0) is None
     proof = basis.prove_pairs()
     assert proof is not None and expand_poly(proof, xs) == poly
+
+
+def test_moment_priority():
+    xs = symbols('x:4')
+    poly = Poly(sum(x**2 for x in xs), *xs, domain=QQ)
+    orbits = orbit_coeffs(Coeff(poly))
+    # P_2 can be left intact or split into the variance and squared mean.
+    hook = prove_moments(orbits, priority=('hook',))
+    deviation = prove_moments(orbits, priority=('deviation',))
+    assert hook != deviation
+    assert expand_poly(hook, xs) == expand_poly(deviation, xs) == poly
+    assert prove_moments(orbits) == hook
+    with patch.object(moment, 'power_sum_coordinates', wraps=moment.power_sum_coordinates) as convert:
+        assert prove_moments(orbits, priority=()) is None
+        convert.assert_not_called()
+        assert prove_moments(orbits, priority=('pairs', 'deviation', 'hook')) == deviation
+        convert.assert_called_once_with(orbits)
+    with pytest.raises(ValueError, match="unknown"):
+        prove_moments(orbits, priority=('hook', 'unknown'))
 
 
 def test_crossing_moment_chains():
@@ -44,10 +66,62 @@ def test_crossing_moment_chains():
     # Two local hooks share a negative term P_5 P_2 mu.
     for expr in [p(2)*c(4)+p(5)*c(1), p(2)*(c(2)-4*mu*c(1)+4*mu**2*c(0))+c(4)]:
         poly = Poly(expr, *xs, domain=QQ)
-        basis = MomentBasis(orbit_coeffs(Coeff(poly)))
-        assert weighted_coordinates(basis.terms, budget=0) is None
-        proof = basis.prove_weighted()
+        basis = PowerSumBasis(orbit_coeffs(Coeff(poly)))
+        assert deviation_coordinates(basis.terms, budget=0) is None
+        proof = moment.prove_deviation_moments(basis.coeff, basis.terms)
         assert proof is not None and expand_poly(proof, xs) == poly
+
+
+@pytest.mark.parametrize('row', [
+    {(0, 2, 4): 1, (0, 3, 3): -1},  # transfer with a spare zero slot
+    {(0, 0, 3): 1, (0, 1, 2): -2, (1, 1, 1): 1},  # convex hook
+    {(0, 0, 4): 1, (0, 1, 3): -4, (0, 2, 2): 4},  # nonzero pair diagonal
+    # Fourth difference plus a first difference at the truncated boundary.
+    {(0, 0, 0, 0, 6): 1, (0, 0, 0, 1, 5): -4, (0, 0, 1, 1, 4): 6, (0, 1, 1, 1, 3): -3},
+])
+def test_weighted_partition_identity(row):
+    xs = symbols('x:3')
+    coeff = Coeff(Poly(1, *xs, domain=QQ))
+    basis = SquaredDeviationMoments(coeff, row)
+    proof = basis.prove()
+    assert proof is not None
+    assert sign_sos(proof, {x: (1, x) for x in xs}) is not None
+    X = coeff.ring.gens
+    mean = sum(X).quo_ground(3)
+    C = [sum(x**j*(x-mean)**2 for x in X).quo_ground(3) for j in range(basis.degree+1)]
+    expected = sum(v*prod(C[j] for j in key) for key, v in row.items())
+    assert expand_poly(proof, xs) == Poly(expected.as_expr(), *xs, domain=QQ)
+
+
+def test_weighted_odd_difference():
+    # With x=(2,2,2,3) the normalized weighted distribution puts mass
+    # 1/4 at 2 and 3/4 at 3. Its E[X*(X-E[X])**3] is negative.
+    coeff = Coeff(Poly(1, *symbols('x:4'), domain=QQ))
+    row = {(0, 0, 0, 4): 1, (0, 0, 1, 3): -3, (0, 1, 1, 2): 3, (1, 1, 1, 1): -1}
+    assert SquaredDeviationMoments(coeff, row).prove() is None
+
+
+def test_weighted_pair():
+    xs = symbols('x:6')
+    mu = sum(xs)/6
+
+    def c(j):
+        return sum(x**j*(x-mu)**2 for x in xs)/6
+
+    poly = Poly(c(4)*c(0)-4*c(3)*c(1)+3*c(2)**2, *xs, domain=QQ)
+    proof = prove_moments(orbit_coeffs(Coeff(poly)), priority=('deviation',))
+    assert proof is not None and expand_poly(proof, xs) == poly
+
+
+def test_high_even_difference():
+    xs = symbols('x:6')
+    mu = sum(xs)/6
+    poly = Poly(sum((x-mu)**6 for x in xs)/6, *xs, domain=QQ)
+    orbits = orbit_coeffs(Coeff(poly))
+    with patch.object(moment, 'prove_univariate', side_effect=AssertionError):
+        for name in ('deviation', 'hook'):
+            proof = prove_moments(orbits, priority=(name,))
+            assert proof is not None and expand_poly(proof, xs) == poly
 
 
 def test_hidden_variance_cube():
@@ -55,11 +129,11 @@ def test_hidden_variance_cube():
     mu = sum(xs)/5
     variance = sum((x-mu)**2 for x in xs)/5
     poly = Poly(variance**3, *xs, domain=QQ)
-    basis = MomentBasis(orbit_coeffs(Coeff(poly)))
-    assert basis._prove_weighted(basis.terms) is None
-    proof = basis.prove_weighted()
+    basis = PowerSumBasis(orbit_coeffs(Coeff(poly)))
+    assert moment._prove_deviation_products(basis.coeff, basis.terms) is None
+    proof = moment.prove_deviation_moments(basis.coeff, basis.terms)
     assert proof is not None and expand_poly(proof, xs) == poly
-    assert MomentBasis(orbit_coeffs(Coeff(-poly))).prove_weighted() is None
+    assert prove_moments(orbit_coeffs(Coeff(-poly)), priority=('deviation',)) is None
 
 
 def test_integrated_edge_weight():
@@ -103,8 +177,8 @@ def test_pair_derivative():
 def test_ordered_coefficients(domain, r):
     xs = symbols('x:4')
     mu = sum(xs)/4
-    for cls in [MonomialBasis, MomentBasis]:
-        f = sum((a*b-r*(a-b)**2)**2 for a in xs for b in xs if cls is MomentBasis or a != b)
+    for cls in [MonomialBasis, PowerSumBasis]:
+        f = sum((a*b-r*(a-b)**2)**2 for a in xs for b in xs if cls is PowerSumBasis or a != b)
         poly = Poly(f, *xs, domain=domain)
         proof = cls(orbit_coeffs(Coeff(poly))).prove_pairs()
         assert proof is not None and Poly(expand_poly(proof, xs), *xs, domain=domain) == poly
@@ -121,7 +195,7 @@ def test_ordered_coefficients(domain, r):
 
     f = sum((x-mu)**2*(x-r*mu)**2 for x in xs)/4
     poly = Poly(f, *xs, domain=domain)
-    proof = MomentBasis(orbit_coeffs(Coeff(poly))).prove_weighted()
+    proof = prove_moments(orbit_coeffs(Coeff(poly)), priority=('deviation',))
     assert proof is not None and Poly(expand_poly(proof, xs), *xs, domain=domain) == poly
 
 
@@ -141,7 +215,7 @@ def test_discrete_fast_path():
     mean = sum(xs)/5
     poly = Poly(sum(x**3*(x-mean)**2 for x in xs), *xs, domain=QQ)
     with patch.object(moment, 'prove_univariate', side_effect=AssertionError):
-        proof = MomentBasis(orbit_coeffs(Coeff(poly))).prove_hook()
+        proof = PowerSumBasis(orbit_coeffs(Coeff(poly))).prove_hook()
     assert expand_poly(proof, xs) == poly
 
 
@@ -180,8 +254,9 @@ def test_moment_hook_with_transfers():
     chain = sum((x-mean)**2*(x**2-3*x*mean+mean**2)**2 for x in xs)/6
     poly = Poly(chain + p(4)*p(2) - p(3)**2 + 2*mean**6, *xs, domain=QQ)
     orbits = orbit_coeffs(Coeff(poly))
-    basis = MomentBasis(orbits)
-    assert project_partitions(basis.terms.items(), 6).split() is None
+    basis = PowerSumBasis(orbits)
+    values, _, _ = project_hook(basis.terms.items(), 6)
+    assert split_differences(difference_coordinates(values, 2), 2) is None
     proof = basis.prove_hook()
     assert expand_poly(proof, xs) == poly
 
@@ -197,7 +272,7 @@ def test_common_moment_factor(interval):
         factor = sum(x**3 for x in xs)
         chain = sum(x**3*(x-mean)**2 for x in xs)
     poly = Poly(factor*chain, *xs, domain=QQ)
-    proof = MomentBasis(orbit_coeffs(Coeff(poly))).prove_hook()
+    proof = PowerSumBasis(orbit_coeffs(Coeff(poly))).prove_hook()
     assert expand_poly(proof, xs) == poly
 
 
@@ -209,7 +284,7 @@ def test_recover_long_hook():
     hooks = recover_moment_hook(orbits)
     assert hooks == {(6,): 1, (5, 1): -6, (4, 1, 1): 15, (3, 1, 1, 1): -20,
                      (2, 1, 1, 1, 1): 15, (1,)*6: -5}
-    assert expand_poly(MomentBasis(orbits).prove_hook(), xs) == poly
+    assert expand_poly(PowerSumBasis(orbits).prove_hook(), xs) == poly
 
     # Perturb an orbit invisible to the two- and three-slot readout.
     modified = orbits.rep.copy()
@@ -222,7 +297,7 @@ def test_interval_requires_signs():
     mean = sum(xs)/6
     # The summand is negative for x outside [0,6*mean] when mean > 0.
     poly = Poly(sum(x*(6*mean-x)*(x-mean)**2*(x-2*mean)**2 for x in xs), *xs)
-    seed = MomentBasis(orbit_coeffs(Coeff(poly))).prove_hook()
+    seed = PowerSumBasis(orbit_coeffs(Coeff(poly))).prove_hook()
     assert seed is not None
     assert sign_sos(seed, {}) is None
     assert sign_sos(seed, {x: (1, x) for x in xs}) is not None

@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence,
 from sympy import Add, Mul, prod
 from sympy.utilities.iterables import multiset_permutations
 
-from .coordinates import Parts, orbit_terms
+from .basis import orbit_terms
+from ..majorization import Parts
 from ...bivariate import homogenize_pair_squares, pair_column
 from ...univariate import adjacent_squares
 
