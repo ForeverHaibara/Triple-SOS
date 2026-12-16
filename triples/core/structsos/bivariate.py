@@ -1,5 +1,5 @@
 """Coordinate changes and homogeneous lifts for bivariate forms."""
-from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Sequence, Tuple
 
 from sympy import Add
 
@@ -44,6 +44,26 @@ def pair_coordinates(values: Sequence[Any], odd: bool) -> List[Any]:
             for j, c in enumerate(pair_column(k, odd)):
                 result[j] += value*c
     return result
+
+
+def homogenize_pair_squares(
+    blocks: Sequence[Tuple[int, Any, Any]], degree: int, a: "Expr", b: "Expr",
+    to_sympy: Callable[[Any], "Expr"],
+) -> "Expr":
+    """Lift adjacent_squares blocks at t = (a-b)**2/(a*b) without division.
+
+    Multiply by (a*b)**(degree//2) and, for odd degree, a+b. This
+    includes the endpoints a*b = 0 and leaves averaging to the caller.
+    """
+    half, odd = divmod(degree, 2)
+    terms = []
+    for k, value, ratio in blocks:
+        root = (a-b)**k
+        if ratio:
+            root *= a*b-to_sympy(ratio)*(a-b)**2
+        power = half-k-2*bool(ratio)
+        terms.append(to_sympy(value)*(a*b)**power*root**2)
+    return (a+b)**odd*Add(*terms)
 
 
 def homogenize_sos(

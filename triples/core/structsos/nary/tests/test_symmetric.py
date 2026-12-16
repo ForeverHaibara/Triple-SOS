@@ -1,4 +1,5 @@
 """Check individual symmetric certificates and changes of coordinates."""
+from itertools import permutations
 from unittest.mock import patch
 
 import pytest
@@ -7,10 +8,10 @@ from sympy import Poly, QQ, RR, prod, sqrt, symbols
 from .....utils.expressions import Coeff
 from .....utils.text_process import expand_poly
 from ....preprocess.signs import sign_sos
-from ..dense_symmetric import _pair_derivative_quotient
 from ..majorization import project_partitions
 from ..symmetric import MomentBasis, MonomialBasis, moment
 from ..symmetric.coordinates import orbit_coeffs, power_sum_relations, recover_moment_hook, weighted_coordinates
+from ..symmetric.edge import _pair_derivative_quotient, integrate_layers, mean_weight_layers
 
 
 @pytest.mark.parametrize('odd', [False, True])
@@ -61,6 +62,30 @@ def test_hidden_variance_cube():
     assert MomentBasis(orbit_coeffs(Coeff(-poly))).prove_weighted() is None
 
 
+def test_integrated_edge_weight():
+    # F = d*R - mean*D(R) has integrated weight (R_a - R_b)/(a-b).
+    # Its empty-tail row is 4*(U-V)**2 and requires a signed coefficient.
+    xs = symbols('x:4')
+    coeff = Coeff(Poly(1, *xs, domain=QQ))
+    X = coeff.ring.gens
+    a, b = X[:2]
+    R = sum(x**6 for x in X) + sum(
+        2*x**5*y + 19*x**4*y**2 + QQ(4, 3)*x**3*y**3 for x, y in permutations(X, 2)
+    )
+    f = 6*R - sum(X).quo_ground(4)*sum(R.diff(x) for x in X)
+    orbits = orbit_coeffs(coeff.from_rep(f))
+    diagonal = orbit_coeffs(coeff.from_rep(sum(X)**4))
+    assert not integrate_layers(mean_weight_layers(diagonal))
+    weight = integrate_layers(mean_weight_layers(orbits))
+    assert weight[1, 1, 0, ()] == -8
+    assert weight.expand(coeff)*(a-b) == R.diff(a)-R.diff(b)
+
+    for seed in (weight.representative(coeff), weight.prove_pairs(coeff)):
+        # Each representative carries one monomial per complement orbit.
+        lifted = (a-b)**2*coeff.ring.from_expr(seed)
+        assert 3*orbit_coeffs(coeff.from_rep(lifted)).rep == 2*orbits.rep
+
+
 def test_pair_derivative():
     a, b = symbols('a b')
     for m in range(2, 13):
@@ -83,6 +108,16 @@ def test_ordered_coefficients(domain, r):
         poly = Poly(f, *xs, domain=domain)
         proof = cls(orbit_coeffs(Coeff(poly))).prove_pairs()
         assert proof is not None and Poly(expand_poly(proof, xs), *xs, domain=domain) == poly
+
+    # The second difference on distinct slots must cross the domain
+    # boundary before constructing Schur sums in the polynomial ring.
+    # Clear the 4! normalization to keep the RR example dyadic.
+    a, b, c = xs[:3]
+    orbits = Coeff(Poly(24*r*(a**4-2*a**3*b+a**2*b*c), *xs, domain=domain))
+    proof = MonomialBasis(orbits).prove_hook()
+    assert proof is not None
+    result = Coeff(Poly(expand_poly(proof, xs), *xs, domain=domain))
+    assert orbit_coeffs(result).rep == orbits.rep
 
     f = sum((x-mu)**2*(x-r*mu)**2 for x in xs)/4
     poly = Poly(f, *xs, domain=domain)
@@ -146,7 +181,7 @@ def test_moment_hook_with_transfers():
     poly = Poly(chain + p(4)*p(2) - p(3)**2 + 2*mean**6, *xs, domain=QQ)
     orbits = orbit_coeffs(Coeff(poly))
     basis = MomentBasis(orbits)
-    assert project_partitions(orbits, basis.terms.items(), 6).split(orbits) is None
+    assert project_partitions(basis.terms.items(), 6).split() is None
     proof = basis.prove_hook()
     assert expand_poly(proof, xs) == poly
 

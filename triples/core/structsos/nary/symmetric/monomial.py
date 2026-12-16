@@ -6,8 +6,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 from sympy import Add, Mul
 
 from .basis import ExchangeableBasis, permutation_average
-from .coordinates import elementary as _elementary, orbit_terms
-from ..majorization import project_partitions
+from .coordinates import elementary as _elementary, extract_common_parts, orbit_terms
 from .....utils.expressions import SymmetricSum
 from .....utils.monomials import generate_partitions
 
@@ -23,22 +22,42 @@ if TYPE_CHECKING:
 class MonomialBasis(ExchangeableBasis):
     """Average over distinct indices, keeping unmarked slots in the same permutation."""
 
-    lifted_hook: Optional["HookDecomposition"] = None
-
     @staticmethod
     def needs_lifting(proof: "HookDecomposition") -> bool:
         return any(_schur_needs_lifting(m, j) for m, j, _ in proof.second_differences)
 
     def prove(self) -> Optional["Expr"]:
         """Try original-degree proofs and save a lifted Schur proof for later."""
-        d = self.coeff.total_degree()
-        projection = project_partitions(self.coeff, self.terms.items(), d, length=min(d, len(self.xs)))
-        hook = projection.split(self.coeff) if projection is not None else None
-        if hook is not None:
-            if not self.needs_lifting(hook):
-                return self.render_hook(hook)
-            self.lifted_hook = hook
-        return self.prove_pairs()
+        proof = self.prove_hook(allow_multipliers=False)
+        return proof if proof is not None else self.prove_pairs()
+
+    def prove_hook(self, *, allow_multipliers: bool = True) -> Optional["Expr"]:
+        """Limit the chain to distinct slots, optionally deferring lifted Schur sums."""
+        degree = self.coeff.total_degree()
+        return self._prove_hook(self.terms, degree, length=min(degree, len(self.xs)),
+                                allow_multipliers=allow_multipliers)
+
+    def prove_conditional_hook(self) -> Optional["Expr"]:
+        """Condition on the single common part k of all monomials.
+
+        M_(k,tail) is the average of x_i**k times M_tail on the other
+        n-1 variables. A Schur multiplier on those variables depends on
+        i, so keep each local denominator inside its summand.
+        """
+        n = len(self.xs)
+        if n < 4:
+            return None
+        common, terms = extract_common_parts(self.terms)
+        if len(common) != 1:
+            return None
+        rep = {p + (0,)*(n-1-len(p)): v for p, v in terms.items()}
+        reduced = MonomialBasis(self.coeff.from_dict(rep, self.xs[:-1]))
+        proof = reduced.prove_hook()
+        if proof is None:
+            return None
+
+        last = self.xs[-1]
+        return Add(*(x**common[0]*proof.xreplace({x: last}) for x in self.xs))/n
 
     def coordinates(self) -> "Terms":
         return dict(orbit_terms(self.coeff))
@@ -53,11 +72,8 @@ class MonomialBasis(ExchangeableBasis):
     def pair_average(self, seed: "Expr", diagonal: "Expr") -> "Expr":
         return permutation_average(seed, self.xs)
 
-    def render_hook(self, proof: "HookDecomposition") -> "Expr":
-        result = self.render_dominance(proof.transfers, proof.positive)
-        if proof.second_differences:
-            result += _schur_sum(self.coeff, proof.second_differences)
-        return result
+    def render_hook_seconds(self, terms: "HookSecondDifferences") -> "Expr":
+        return _schur_sum(self.coeff, terms)
 
 
 def _schur_needs_lifting(m: int, j: int) -> bool:
@@ -129,7 +145,7 @@ def _schur_sum(coeff: "Coeff", schur_terms: "HookSecondDifferences") -> "Expr":
             table[root] = table.get(root, coeff.ring.zero) + weight.quo_ground(stabilizer)
 
     for m, j, value in schur_terms:
-        scale = value*(2*factorial(j)*factorial(n-3-j))/factorial(n)
+        scale = coeff.unwrap(value)*(2*factorial(j)*factorial(n-3-j))/factorial(n)
         outside = elementary(3, j)
         if not _schur_needs_lifting(m, j):
             if m == 1:

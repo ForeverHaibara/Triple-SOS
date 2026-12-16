@@ -130,12 +130,14 @@ def recover_moment_hook(orbits: "Coeff") -> Optional[Terms]:
     return terms
 
 
-def factor_moments(terms: Terms) -> Tuple[Parts, Terms]:
-    """Extract the monomial gcd in the formal generators P_1, P_2, ...
+def extract_common_parts(terms: Terms) -> Tuple[Parts, Terms]:
+    """Remove the multiset intersection from all partitions, preserving dominance.
 
-    Removing shared parts can turn nonhooks into a single hook chain.
-    It also preserves dominance comparisons, since adjoining the same
-    multiset to two partitions preserves their dominance order.
+    A common part is a factor for independent draws and a fixed slot for
+    distinct draws. The caller supplies the corresponding averaging rule.
+
+    >>> extract_common_parts({(5, 2): 1, (4, 2, 1): -2, (3, 2, 1, 1): 1})
+    ((2,), {(5,): 1, (4, 1): -2, (3, 1, 1): 1})
     """
     if len(terms) < 2:
         return (), terms

@@ -1,9 +1,8 @@
 """Check projection identities, including unreachable endpoints and optimal cuts."""
 from itertools import product
 
-from sympy import Poly, QQ, symbols
+from sympy import QQ
 
-from .....utils.expressions import Coeff
 from ..majorization import max_weight_bipartite_flow, project_chain, project_partition_chain, project_partitions
 
 
@@ -26,24 +25,22 @@ def test_flow_all_cuts():
 
 
 def test_missing_endpoints():
-    coeff = Coeff(Poly(symbols('x')**6, domain=QQ))
     chain = [(4, 2), (3, 2, 1), (2, 2, 2)]
     # No chain element can supply 51. A direct match must cover it first.
     data = {(6,): 2, (5, 1): -1, (4, 2): 1, (2, 2, 1, 1): 3}
-    values, moves, positive = project_partition_chain(coeff, data.items(), chain)
+    values, moves, positive = project_partition_chain(data.items(), chain)
     assert values == [2, 0, 0]
     assert positive == {(2, 2, 1, 1): 3}
     assert ((6,), (5, 1), 1) in moves
     data[(5, 1)] = -3
-    assert project_partition_chain(coeff, data.items(), chain) is None
+    assert project_partition_chain(data.items(), chain) is None
 
 
 def test_truncated_hook():
-    coeff = Coeff(Poly(symbols('x')**6, domain=QQ))
     data = {(6,): 2, (1,)*6: -1}
     chain = [(6,), (5, 1)]
-    values, moves, _ = project_partition_chain(coeff, data.items(), chain)
-    hook = project_partitions(coeff, data.items(), 6, length=2)
+    values, moves, _ = project_partition_chain(data.items(), chain)
+    hook = project_partitions(data.items(), 6, length=2)
     assert values == [2, -1]
     assert hook.moves == moves == [((5, 1), (1,)*6, 1)]
     assert hook.coordinates == (2,)
@@ -61,12 +58,10 @@ def test_poset_projection():
 
 def test_projection():
     # A mixed comparison, a signed hook chain and a surplus at H_6.
-    xs = symbols('x:6')
-    coeff = Coeff(Poly(xs[0]**6, *xs))
     terms = {(4, 2): 2, (3, 3): -2, (6,): 1, (5, 1): -4,
              (4, 1, 1): 4, (2, 1, 1, 1, 1): -1, (1,)*6: 3}
-    projection = project_partitions(coeff, terms.items(), 6)
+    projection = project_partitions(terms.items(), 6)
     assert projection.coordinates == (1, -2, -1, 0, 0)
-    assert projection.split(coeff) is None
+    assert projection.split() is None
     assert projection.base().transfers == {(4, 2, ()): 2}
     assert projection.positive == {(1,)*6: 3}

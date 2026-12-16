@@ -3,19 +3,15 @@
 Decompose coefficients indexed by partitions of a fixed degree. The caller
 chooses the basis, supplies the length of the hook chain and renders the
 result as a polynomial certificate. Projection uses only dominance. The
-remaining chain can be tested by discrete convexity in either basis, or
-by a stronger criterion specific to the chosen basis.
+remaining chain can be tested by discrete convexity or a stronger
+criterion specific to the chosen basis. Supply ordered scalar weights
+throughout, with no conversion to or from polynomial coefficients.
 """
 from functools import lru_cache
 from itertools import accumulate
 from typing import (
-    TYPE_CHECKING, Any, Callable, Dict, Iterable, List,
-    NamedTuple, Optional, Sequence, Tuple, TypeVar
+    Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, TypeVar
 )
-
-if TYPE_CHECKING:
-    from ....utils.expressions import Coeff
-
 
 _U = TypeVar('_U')
 _V = TypeVar('_V')
@@ -282,26 +278,11 @@ def _partition_order() -> Callable[[_Parts, _Parts], bool]:
     return dominates
 
 
-def _raw_projection(
-    coeff: "Coeff", result: Optional[Projection[_Parts]],
-) -> Optional[Projection[_Parts]]:
-    _unwrap = coeff.unwrap
-    if result is None:
-        return None
-    values, moves, positive = result
-    return (
-        [_unwrap(v) if v else coeff.domain.zero for v in values],
-        [(u, v, _unwrap(w)) for u, v, w in moves],
-        {u: _unwrap(w) for u, w in positive.items()},
-    )
-
-
 def project_partition_chain(
-    coeff: "Coeff", terms: Iterable[Tuple[_Parts, Any]], chain: Sequence[_Parts],
+    terms: Iterable[Tuple[_Parts, Any]], chain: Sequence[_Parts],
 ) -> Optional[Projection[_Parts]]:
-    """Adapt equal-degree partitions and the coefficient order to project_chain."""
-    ordered = ((u, coeff.wrap(v)) for u, v in terms)
-    return _raw_projection(coeff, project_chain(ordered, chain, _partition_order()))
+    """Project comparable weights on equal-degree partitions ordered by dominance."""
+    return project_chain(terms, chain, _partition_order())
 
 
 def unit_transfers(moves: Iterable[_Move]) -> _Transfers:
@@ -358,9 +339,9 @@ class HookProjection(NamedTuple):
         """Return the terms outside the chain for a separate chain proof."""
         return HookDecomposition(unit_transfers(self.moves), [], self.positive)
 
-    def split(self, coeff: "Coeff") -> Optional[HookDecomposition]:
+    def split(self) -> Optional[HookDecomposition]:
         """Complete the projection using monotonicity and convexity."""
-        chain = split_hook(coeff, self.coordinates, degree=self.degree)
+        chain = split_hook(self.coordinates, self.degree)
         if chain is None:
             return None
         for high, low, value in self.moves:
@@ -368,9 +349,7 @@ class HookProjection(NamedTuple):
         return HookDecomposition(chain.transfers, chain.second_differences, self.positive)
 
 
-def split_hook(
-    coeff: "Coeff", coordinates: Sequence[Any], *, degree: Optional[int] = None,
-) -> Optional[HookDecomposition]:
+def split_hook(coordinates: Sequence[Any], degree: int) -> Optional[HookDecomposition]:
     """Express a hook combination using nonnegative first and second differences.
 
     For hook terms H_1, ..., H_L in either basis, set D_s = H_s-H_(s+1)
@@ -381,35 +360,28 @@ def split_hook(
 
     The coordinates `(3, 1, 2)` give `D_1 + D_3 + 2*C_1` in degree four.
 
-    >>> from sympy import QQ
-    >>> from sympy.abc import a, b, c, d
-    >>> from triples.utils.expressions import Coeff
-    >>> coeff = Coeff((a**4).as_poly(a, b, c, d, domain='QQ'))
-    >>> transfers, second_differences, _ = split_hook(coeff, [QQ(3), QQ(1), QQ(2)])
+    >>> transfers, second_differences, _ = split_hook([3, 1, 2], 4)
     >>> transfers == {(4, 0, ()): 1, (2, 0, (1, 1)): 1}
     True
-    >>> second_differences == [(2, 0, QQ(2))]
+    >>> second_differences == [(2, 0, 2)]
     True
     """
-    split = split_nonnegative_sequence([coeff.wrap(value) for value in coordinates])
+    split = split_nonnegative_sequence(coordinates)
     if split is None:
         return None
     steps, gaps = split
-    _unwrap = coeff.unwrap
-    d = coeff.total_degree() if degree is None else degree
     transfers: _Transfers = {}
     second_differences: HookSecondDifferences = []
     for j, (step, second_difference) in enumerate(zip(steps, gaps)):
-        step, second_difference = _unwrap(step), _unwrap(second_difference)
         if step:
-            transfers[d-j, 0, (1,)*j] = step
+            transfers[degree-j, 0, (1,)*j] = step
         if second_difference:
-            second_differences.append((d-j-2, j, second_difference))
+            second_differences.append((degree-j-2, j, second_difference))
     return HookDecomposition(transfers, second_differences, {})
 
 
 def project_partitions(
-    coeff: "Coeff", terms: Iterable[Tuple[_Parts, Any]], degree: int, *, length: Optional[int] = None,
+    terms: Iterable[Tuple[_Parts, Any]], degree: int, *, length: Optional[int] = None,
 ) -> Optional[HookProjection]:
     """Project onto the hook chain by unit transfers and positive summands.
 
@@ -418,21 +390,18 @@ def project_partitions(
     of D_k. Set `degree` after removing any common factors. The chain
     has full length unless the basis limits the number of slots.
 
-    Supply each partition once, in descending order of its positive
-    parts. Here C_1 is combined with a single transfer from 222 to 2211.
+    Supply comparable weights and distinct partitions with positive
+    parts in descending order. Here C_1 is combined with a single transfer from 222 to 2211.
 
-    >>> from sympy.abc import a, b, c, d, e
-    >>> from triples.utils.expressions import Coeff
-    >>> coeff = Coeff((a**6).as_poly(a, b, c, d, e, domain='QQ'))
     >>> terms = {(6,): 1, (5, 1): -2, (4, 1, 1): 1, (2, 2, 2): 1, (2, 2, 1, 1): -1}
-    >>> result = project_partitions(coeff, terms.items(), 6, length=5).split(coeff)
+    >>> result = project_partitions(terms.items(), 6, length=5).split()
     >>> result.second_differences == [(4, 0, 1)] and result.transfers == {(2, 0, (2, 2)): 1}
     True
 
     Projection can succeed even if the remaining hook fails the difference test.
 
     >>> terms = {(3, 1, 1, 1): 1, (2, 2, 2): -1}
-    >>> project_partitions(coeff, terms.items(), 6, length=5).split(coeff) is None
+    >>> project_partitions(terms.items(), 6, length=5).split() is None
     True
     """
     if length is None:
@@ -446,14 +415,13 @@ def project_partitions(
     def bounds(u: _Parts) -> Tuple[int, int]:
         return min(degree-u[0], length), min(len(u), length)-1
 
-    ordered = ((u, coeff.wrap(v)) for u, v in terms)
-    projection = _raw_projection(coeff, _project(ordered, length, at, bounds, _partition_order()))
+    projection = _project(terms, length, at, bounds, _partition_order())
     if projection is None:
         return None
     hooks, moves, positive = projection
     coordinates = difference_coordinates(hooks, 2)
     surplus = coordinates.pop()
-    if not coeff.prove_implicit(surplus):
+    if not (surplus >= 0):
         return None
     if surplus:
         positive[at(length-1)] = surplus

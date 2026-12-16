@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence,
 
 from sympy import Add, S
 
-from ..majorization import project_partition_chain, unit_transfers
-from ...bivariate import pair_coordinates
+from ..majorization import project_partition_chain, project_partitions, unit_transfers
+from ...bivariate import homogenize_pair_squares, pair_coordinates
 from ...univariate import adjacent_squares
 from .....utils.expressions import SymmetricSum
 
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from sympy import Expr
 
     from .coordinates import Parts, Terms
-    from ..majorization import Projection
+    from ..majorization import HookDecomposition, HookSecondDifferences, Projection
     from .....utils.expressions import Coeff
 
 
@@ -29,7 +29,7 @@ def permutation_average(seed: "Expr", xs: Sequence["Expr"]) -> "Expr":
     return SymmetricSum(seed, xs, evaluate=False)/factorial(len(xs))
 
 
-def _pair_candidates(coeff: "Coeff", terms: "Terms") -> Iterator[Tuple[int, "Parts"]]:
+def _pair_candidates(terms: "Terms") -> Iterator[Tuple[int, "Parts"]]:
     """An interior negative term determines two distinct positive parts.
 
     This sparse search can miss chains whose negative entries arise
@@ -37,7 +37,7 @@ def _pair_candidates(coeff: "Coeff", terms: "Terms") -> Iterator[Tuple[int, "Par
     """
     seen = set()
     for u, v in terms.items():
-        if not v or not coeff.prove_implicit(-v):
+        if not v or not (-v >= 0):
             continue
         for i, j in combinations(range(len(u)), 2):
             m = u[i]+u[j]
@@ -50,7 +50,7 @@ def _pair_candidates(coeff: "Coeff", terms: "Terms") -> Iterator[Tuple[int, "Par
 
 
 def decompose_pairs(
-    coeff: "Coeff", terms: "Terms", budget: int = 100000,
+    terms: "Terms", budget: int = 100000,
 ) -> Optional[Tuple["Projection[Parts]", int, "Parts", List[Tuple[int, Any, Any]]]]:
     """Try two-part chains from the axis to balance, keeping the other parts fixed.
 
@@ -59,11 +59,11 @@ def decompose_pairs(
     complete a square. Return (projection, m, tail, squares) on success,
     with squares in the format of adjacent_squares.
 
-    >>> from sympy.abc import x
-    >>> from triples.utils.expressions import Coeff
-    >>> coeff = Coeff((x**4).as_poly(domain='QQ'))
+    Use comparable coefficients supporting exact division for the square
+    completion. Python integer inputs are also accepted.
+
     >>> terms = {(4,): 1, (3, 1): -4, (2, 2): 3}
-    >>> (values, moves, positive), m, tail, squares = decompose_pairs(coeff, terms)
+    >>> (values, moves, positive), m, tail, squares = decompose_pairs(terms)
     >>> values == [1, -4, 3] and (m, tail, moves, positive) == (4, (), [], {})
     True
     >>> squares == [(2, 1, 0)]
@@ -76,22 +76,20 @@ def decompose_pairs(
 
     => (4s((a+b)4)+s((2a)4))(4s((a+b)2)+s((2a)2))-(4s((a+b)3)+s((2a)3))2
     """
-    if not coeff.domain.is_Field:
-        return None
     # Charge the dense bipartite graph and the quadratic bivariate transform.
-    for m, tail in _pair_candidates(coeff, terms):
+    for m, tail in _pair_candidates(terms):
         length = m//2+1
         budget -= (length+len(terms))**2
         if budget < 0:
             break
         chain = [tuple(sorted(tail+(m,), reverse=True))]
         chain.extend(tuple(sorted(tail+(m-j, j), reverse=True)) for j in range(1, length))
-        projection = project_partition_chain(coeff, terms.items(), chain)
+        projection = project_partition_chain(terms.items(), chain)
         if projection is None:
             continue
         residual, _, _ = projection
         values = pair_coordinates(residual, bool(m%2))
-        blocks = adjacent_squares([coeff.wrap(v) for v in values])
+        blocks = adjacent_squares(values)
         if blocks is not None:
             return projection, m, tail, blocks
     return None
@@ -104,6 +102,7 @@ class ExchangeableBasis(ABC):
         self.coeff = coeff
         self.xs = coeff.gens
         self._terms: Optional["Terms"] = None
+        self.lifted_hook: Optional["HookDecomposition"] = None
 
     @property
     def terms(self) -> "Terms":
@@ -143,27 +142,57 @@ class ExchangeableBasis(ABC):
             result += self.pair_average((a-b)**2*Add(*pairs)/2, S.Zero)
         return result
 
-    def _render_pair(
-        self, m: int, tail: "Parts", blocks: Sequence[Tuple[int, Any, Any]], surplus: Any,
-    ) -> "Expr":
-        # Homogenize in (a-b)**2 and ab directly, including a*b == 0.
-        a, b = self.xs[:2]
-        terms = []
-        for k, value, ratio in blocks:
-            root = (a-b)**k
-            if ratio:
-                root *= a*b-self.coeff.to_sympy(ratio)*(a-b)**2
-            power = m//2-k-2*bool(ratio)
-            terms.append(self.coeff.to_sympy(value)*(a*b)**power*root**2)
-        seed = self.weight(tail, 2)*(a+b)**(m%2)*Add(*terms)/2
-        diagonal = self.coeff.to_sympy(surplus)*self.weight((m,)+tail, 0) if surplus else S.Zero
-        return self.pair_average(seed, diagonal)
+    @staticmethod
+    def needs_lifting(proof: "HookDecomposition") -> bool:
+        """Whether to postpone this certificate in favor of the original degree."""
+        return False
+
+    @abstractmethod
+    def render_hook_seconds(self, terms: "HookSecondDifferences") -> "Expr":
+        """Certify the second differences in this sampling model."""
+
+    def render_hook(self, proof: "HookDecomposition") -> "Expr":
+        result = self.render_dominance(proof.transfers, proof.positive)
+        if proof.second_differences:
+            result += self.render_hook_seconds(proof.second_differences)
+        return result
+
+    def prove_signed_hook(self, coordinates: Sequence[Any]) -> Optional["Expr"]:
+        """Optional stronger test when the discrete difference test fails."""
+        return None
+
+    def _prove_hook(
+        self, terms: "Terms", degree: int, *, length: Optional[int] = None, allow_multipliers: bool = True,
+    ) -> Optional["Expr"]:
+        """Project once and reuse the dominance moves for either chain test."""
+        ordered = ((p, self.coeff.wrap(v)) for p, v in terms.items())
+        projection = project_partitions(ordered, degree, length=length)
+        if projection is None:
+            return None
+        proof = projection.split()
+        if proof is None:
+            chain = self.prove_signed_hook(projection.coordinates)
+            if chain is None:
+                return None
+            return self.render_hook(projection.base()) + chain
+        if not allow_multipliers and self.needs_lifting(proof):
+            self.lifted_hook = proof
+            return None
+        return self.render_hook(proof)
 
     def prove_pairs(self, budget: int = 100000) -> Optional["Expr"]:
         """Try G[j] indexed by (m-j, j, tail), from the axis to balance."""
-        proof = decompose_pairs(self.coeff, self.terms, budget)
+        if not self.coeff.domain.is_Field:
+            return None
+        ordered = {p: self.coeff.wrap(v) for p, v in self.terms.items()}
+        proof = decompose_pairs(ordered, budget)
         if proof is None:
             return None
         (values, moves, positive), m, tail, blocks = proof
         base = self.render_dominance(unit_transfers(moves), positive)
-        return base + self._render_pair(m, tail, blocks, sum(values, self.coeff.domain.zero))
+        a, b = self.xs[:2]
+        pair = homogenize_pair_squares(blocks, m, a, b, self.coeff.to_sympy)
+        seed = self.weight(tail, 2)*pair/2
+        surplus = sum(values)
+        diagonal = self.coeff.to_sympy(surplus)*self.weight((m,)+tail, 0) if surplus else S.Zero
+        return base + self.pair_average(seed, diagonal)

@@ -1,5 +1,4 @@
 """Vandermonde reduction on equal-variable subspaces of symmetric forms."""
-from collections import Counter
 from functools import lru_cache, partial, reduce
 from itertools import chain, combinations, product
 from math import factorial, gcd
@@ -15,16 +14,16 @@ from .symmetric import MomentBasis, MonomialBasis
 from .symmetric.coordinates import (
     elementary as _elementary, mean_power_counts, orbit_coeffs as _orbit_coeffs, orbit_terms,
 )
-from ..bivariate import pair_column
+from .symmetric.edge import edge_derivative_quotient, integrate_layers, mean_weight_layers
 from ..utils import structsos_reorder_symmetry
 from ....utils.expressions import SymmetricSum
 from ....utils.expressions.coeff import PartialOrder, PartialOrderElement
 
 if TYPE_CHECKING:
     from sympy import Expr
-    from sympy.polys.domains import Domain
     from sympy.polys.rings import PolyElement
 
+    from .symmetric.edge import EdgeWeight
     from ....utils.expressions import Coeff
 
 
@@ -32,7 +31,6 @@ _Exponents = Tuple[int, ...]
 _T = TypeVar("_T")
 _Variable = TypeVar("_Variable", "PolyElement", "Expr")
 _LiftTerms = List[Tuple["PolyElement", "PolyElement"]]
-_EdgeWeightKey = Tuple[int, int, int, _Exponents]
 _Column = Tuple["PolyElement", ...]
 _ColumnTerm = Tuple["PolyElement", "PolyElement"]
 
@@ -909,7 +907,7 @@ def _face_candidates(
     if shape == (n-1, 1) and degree > 2:
         coordinates = _hook_axis_coordinates(orbits, w)
         if coordinates is not None:
-            split = split_hook(orbits, coordinates)
+            split = split_hook([orbits.wrap(v) for v in coordinates], degree)
             if split is not None:
                 if allow_multipliers or not MonomialBasis.needs_lifting(split):
                     block = _hook_orbits_from_coordinates(orbits, coordinates)
@@ -1010,174 +1008,9 @@ def _hook_orbits_from_coordinates(orbits: "Coeff", coordinates: Sequence[Any]) -
     return orbits.from_rep(block)
 
 
-class _EdgeWeight(Dict[_EdgeWeightKey, Any]):
-    """Store the polynomial weight of `(a-b)**2` for a fixed pair of variables.
-
-    Each term is `(U**u * V**v * A**odd)` times a complement orbit average,
-    where `U=(a-b)**2`, `V=a*b` and `A=a+b`.
-    Keys are `(u, v, odd, tail)` with odd in {0, 1} and positive tail exponents
-    sorted in descending order.
-    """
-
-    __slots__ = ('domain', 'nvars')
-
-    def __init__(self, domain: "Domain", nvars: int, terms: Iterable[Tuple[_EdgeWeightKey, Any]] = ()) -> None:
-        super().__init__(terms)
-        self.domain = domain
-        self.nvars = nvars
-
-    def copy(self) -> "_EdgeWeight":
-        return _EdgeWeight(self.domain, self.nvars, self.items())
-
-    def add_term(self, key: _EdgeWeightKey, value: Any) -> None:
-        previous = self.get(key)
-        if previous is not None:
-            value += previous
-        if value:
-            self[key] = value
-        else:
-            self.pop(key, None)
-
-    def add_terms(self, terms: Iterable[Tuple[_EdgeWeightKey, Any]]) -> None:
-        for key, value in terms:
-            self.add_term(key, value)
-
-    def __iadd__(self, other: "_EdgeWeight") -> "_EdgeWeight":
-        """Add an edge weight with the same domain and arity in place."""
-        self.add_terms(other.items())
-        return self
-
-    def quo_ground(self, divisor: int) -> "_EdgeWeight":
-        denominator = self.domain.convert(divisor)
-        return _EdgeWeight(self.domain, self.nvars, ((key, value/denominator) for key, value in self.items()))
-
-    def translation_derivative(self, divisor: int) -> "_EdgeWeight":
-        """Compute D/divisor using D(U)=0, D(V)=A and D(A)=2."""
-        result = _EdgeWeight(self.domain, self.nvars)
-        denominator = self.domain.convert(divisor)
-        for (u, v, odd, tail), value in self.items():
-            scale = value/denominator
-            if odd:
-                result.add_term((u, v, 0, tail), (2+4*v)*scale)
-            if v:
-                result.add_term((u+odd, v-1, 1-odd, tail), v*scale)
-            for index, power in enumerate(tail):
-                powers = tail[:index] + (power-1,) + tail[index+1:]
-                smaller = tuple(sorted((k for k in powers if k), reverse=True))
-                result.add_term((u, v, odd, smaller), power*scale)
-        return result
-
-    def mul_mean(self) -> "_EdgeWeight":
-        """Multiply by the mean, placing the next factor in a marked or unmarked slot."""
-        n = self.nvars
-        result = _EdgeWeight(self.domain, n)
-        denominator = self.domain.convert(n)
-        for (u, v, odd, tail), value in self.items():
-            scale = value/denominator
-            result.add_term((u+odd, v, 1-odd, tail), scale)
-            if odd:
-                result.add_term((u, v+1, 0, tail), 4*scale)
-            for index, power in enumerate(tail):
-                larger = tuple(sorted(tail[:index] + (power+1,) + tail[index+1:], reverse=True))
-                result.add_term((u, v, odd, larger), scale)
-            if len(tail) < n-2:
-                result.add_term((u, v, odd, tail+(1,)), (n-2-len(tail))*scale)
-        return result
-
-
-@lru_cache(256)
-def _pair_derivative_quotient(i: int, j: int) -> Tuple[Tuple[int, int, int, int], ...]:
-    """Apply (d/da - d/db)/(a-b) = 4*d/dU - d/dV, with A = a+b fixed.
-
-    A reflected pair contributes V**j times a single column of the
-    bivariate transform. The central monomial occurs just once.
-    """
-    k, odd = divmod(i-j, 2)
-    col = pair_column(k, bool(odd)) if i != j else [1]
-    h = k+j
-    result = []
-    for u, value in enumerate(col):
-        weight = -(h-u)*value
-        if u < k:
-            weight += 4*(u+1)*col[u+1]
-        if weight:
-            result.append((u, h-u-1, odd, weight))
-    return tuple(result)
-
-
-def _edge_derivative_quotient(orbits: "Coeff") -> _EdgeWeight:
-    """Read Q=(F_a-F_b)/(a-b) in the pair basis with complement orbit weights."""
-    n, domain = orbits.nvars, orbits.domain
-    placements = domain.convert(n*(n-1))
-    result = _EdgeWeight(domain, n)
-    for powers, value in orbit_terms(orbits):
-        counts = Counter(powers)
-        if len(powers) < n:
-            counts[0] = n-len(powers)
-        for i, count in counts.items():
-            for j, other in counts.items():
-                multiplicity = count*(other-(i == j))
-                if i < j or i+j < 2 or not multiplicity:
-                    continue
-                rest = counts.copy()
-                rest[i] -= 1
-                rest[j] -= 1
-                tail = tuple(k for k in sorted(rest, reverse=True) if k for _ in range(rest[k]))
-                scale = value*multiplicity/placements
-                result.add_terms(((u, v, odd, tail), scale*weight)
-                                 for u, v, odd, weight in _pair_derivative_quotient(i, j))
-    return result
-
-
-def _edge_weight_rep(coeff: "Coeff", weights: _EdgeWeight) -> "Expr":
-    """Use one monomial per complement orbit for the full symmetric sum."""
-    a, b, *other = coeff.gens
-    groups: Dict[Tuple[int, int, int], List["Expr"]] = {}
-    for (u, v, odd, tail), value in weights.items():
-        monomial = Mul(*(x**k for x, k in zip(other, tail)))
-        groups.setdefault((u, v, odd), []).append(coeff.to_sympy(value)*monomial)
-    return Add(*((a-b)**(2*u)*(a*b)**v*(a+b)**odd*Add(*terms)
-                 for (u, v, odd), terms in groups.items()))
-
-
-def _expand_edge_weight(coeff: "Coeff", weights: _EdgeWeight) -> "PolyElement":
-    """Expand a weight for the partial-symmetry solver, including each complement orbit average."""
-    ring = coeff.ring
-    a, b = ring.gens[:2]
-    n_other = coeff.nvars-2
-    permutations = factorial(n_other)
-    groups: Dict[Tuple[int, int, int], Dict[_Exponents, Any]] = {}
-    for (u, v, odd, tail), value in weights.items():
-        powers = tail + (0,)*(n_other-len(tail))
-        stabilizer = prod(map(factorial, Counter(powers).values()))
-        count = coeff.domain.convert(permutations//stabilizer)
-        scale = value/count
-        group = groups.setdefault((u, v, odd), {})
-        group.update(((0, 0)+tuple(p), scale) for p in multiset_permutations(powers))
-    return sum(((a-b)**(2*u)*(a*b)**v*(a+b)**odd*ring.from_dict(group)
-                for (u, v, odd), group in groups.items()), ring.zero)
-
-
-def _mean_weight_layers(orbits: "Coeff", degree: int) -> Tuple[_EdgeWeight, ...]:
-    """Compute the integrated Taylor coefficients of the marked edge weight.
-
-    Layer r is `D**r(Q)` divided by `degree*(degree-1)*...*(degree-r)`.
-    The factor `mean**r` is kept outside the layer.
-    """
-    current = _edge_derivative_quotient(orbits).quo_ground(degree)
-    layers = []
-    for power in range(degree-1):
-        if not current:
-            break
-        layers.append(current)
-        if power < degree-2:
-            current = current.translation_derivative(degree-1-power)
-    return tuple(layers)
-
-
 def _peel_mean_weight(
-    orbits: "Coeff", weight: _EdgeWeight, mean: "Expr", degree: int,
-) -> Optional[Tuple["Expr", _EdgeWeight]]:
+    orbits: "Coeff", weight: "EdgeWeight", mean: "Expr", degree: int,
+) -> Optional[Tuple["Expr", "EdgeWeight"]]:
     """Find a squared column kernel with a nonnegative residual edge weight."""
     if degree < 4:
         return None
@@ -1219,7 +1052,7 @@ def _peel_mean_weight(
             kernel_orbits = {key: value for key, value in combined.items() if value}
         rep = orbits.ring.from_dict({key+(0,)*(n-len(key)): v for key, v in kernel_orbits.items()})
         # Translation invariance makes the integrated weight Q/kernel_degree.
-        direction = _edge_derivative_quotient(orbits.from_rep(rep)).quo_ground(kernel_degree)
+        direction = edge_derivative_quotient(orbits.from_rep(rep)).quo_ground(kernel_degree)
         power = degree-kernel_degree
         for _ in range(power):
             direction = direction.mul_mean()
@@ -1268,7 +1101,7 @@ def _mean_contraction(coeff: "Coeff", orbits: Optional["Coeff"] = None) -> Optio
     center = coeff.to_sympy(diagonal)*mean**degree
     if orbits is None:
         orbits = _orbit_coeffs(coeff)
-    layers = _mean_weight_layers(orbits, degree)
+    layers = mean_weight_layers(orbits)
 
     a, b = coeff.gens[:2]
     # Each unordered pair occurs in 2*(n-2)! permutations.
@@ -1280,22 +1113,18 @@ def _mean_contraction(coeff: "Coeff", orbits: Optional["Coeff"] = None) -> Optio
         return SymmetricSum((a-b)**2*weight, coeff.gens, evaluate=False)/normalization
 
     if all(_nonnegative(coeff, layer.values()) for layer in layers):
-        return center + Add(*(mean**power*sum_edges(_edge_weight_rep(coeff, layer))
+        return center + Add(*(mean**power*sum_edges(layer.representative(coeff))
                               for power, layer in enumerate(layers)))
 
-    def _integrate_layers(layers: Sequence[_EdgeWeight]) -> _EdgeWeight:
-        """Combine the Taylor layers with their mean powers in the marked basis."""
-        integrated = _EdgeWeight(coeff.domain, n)
-        for layer in reversed(layers):
-            integrated = integrated.mul_mean()
-            integrated += layer
-        return integrated
-
-    integrated = _integrate_layers(layers)
+    integrated = integrate_layers(layers)
     if _nonnegative(coeff, integrated.values()):
-        return center + sum_edges(_edge_weight_rep(coeff, integrated))
+        return center + sum_edges(integrated.representative(coeff))
 
-    expanded = coeff.from_rep(_expand_edge_weight(coeff, integrated))
+    seed = integrated.prove_pairs(coeff)
+    if seed is not None:
+        return center + sum_edges(seed)
+
+    expanded = coeff.from_rep(integrated.expand(coeff))
     proof = structsos_nary_dense_partial_symmetric(expanded, need_reorder=False)
     if proof is not None:
         return center + sum_edges(proof.together())
@@ -1304,7 +1133,7 @@ def _mean_contraction(coeff: "Coeff", orbits: Optional["Coeff"] = None) -> Optio
     if peeled is None:
         return None
     block, residual = peeled
-    return center + block + sum_edges(_edge_weight_rep(coeff, residual))
+    return center + block + sum_edges(residual.representative(coeff))
 
 
 def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
@@ -1377,6 +1206,8 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
 
     Mean contraction gives a symmetric sum of weighted pair squares. If its
     weight cannot be certified, try merging subsets at their means.
+    When all partitions share a single part, condition on its variable
+    and retry the monomial hook on the remaining variables.
 
     A final sweep can use the multiplier `p_1 = sum(x_i)`, which is positive
     away from the origin in the nonnegative orthant.
@@ -1395,6 +1226,8 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
 
     => s(a4d(a-b)(a-c))
 
+    => s(a5b2-2a4b2c+a3b2cd)
+
     => (a+b+c+d+e)5-3125abcde
 
     => s(a6-2a5b+a4bc+a3bcd-a2bcde+1/10(a-b)2(a-c)2(b-c)2)
@@ -1412,8 +1245,8 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
     if _nonnegative(coeff, orbits.rep.values()):
         return coeff.rep.as_expr()
 
+    monomials = MonomialBasis(orbits)
     if degree > 3:
-        monomials = MonomialBasis(orbits)
         for basis in (monomials, MomentBasis(orbits)):
             solution = basis.prove()
             if solution is not None:
@@ -1429,6 +1262,8 @@ def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
         solution = _mean_contraction(coeff, orbits)
     if solution is None:
         solution = _merge_means(coeff)
+    if solution is None and degree > 3:
+        solution = monomials.prove_conditional_hook()
     if solution is None:
         linear = sum(coeff.ring.gens, coeff.ring.zero)
         multiplied = _orbit_coeffs(coeff.from_rep(coeff.rep*linear))

@@ -7,10 +7,9 @@ from sympy import Add, Integer, Mul, Poly, S
 
 from .basis import ExchangeableBasis, permutation_average
 from .coordinates import (
-    factor_moments, power_sum_coordinates, power_sum_relations,
+    extract_common_parts, power_sum_coordinates, power_sum_relations,
     recover_moment_hook, weighted_coordinates,
 )
-from ..majorization import project_partitions
 from ...bivariate import homogenize_sos
 from ...univariate import IntervalProof, adjacent_squares, prove_univariate
 
@@ -163,32 +162,23 @@ class MomentBasis(ExchangeableBasis):
         weight = Add(*(self.coeff.to_sympy(v)*x**m*mu**j for m, j, v in terms))
         return permutation_average((x-mu)**2*weight, self.xs)
 
-    def _prove_hook(self, terms: "Terms") -> Optional["Expr"]:
-        common, terms = factor_moments(terms)
-        degree = self.coeff.total_degree() - sum(common)
-        projection = project_partitions(self.coeff, terms.items(), degree)
-        if projection is None:
-            return None
-        proof = projection.split(self.coeff)
-        chain: "Expr" = S.Zero
-        if proof is None:
-            seed = prove_moment_hook(self.coeff, projection.coordinates)
-            if seed is None:
-                return None
-            chain = permutation_average(seed, self.xs)
-            proof = projection.base()
-        if proof.second_differences:
-            chain += self.render_hook_seconds(proof.second_differences)
-        base = self.render_dominance(proof.transfers, proof.positive)
-        return self.weight(common, 0) * (chain + base)
+    def prove_signed_hook(self, coordinates: Sequence[Any]) -> Optional["Expr"]:
+        raw = [self.coeff.unwrap(v) if v else self.coeff.domain.zero for v in coordinates]
+        seed = prove_moment_hook(self.coeff, raw)
+        return permutation_average(seed, self.xs) if seed is not None else None
+
+    def _prove_factored_hook(self, terms: "Terms") -> Optional["Expr"]:
+        common, reduced = extract_common_parts(terms)
+        proof = self._prove_hook(reduced, self.coeff.total_degree()-sum(common))
+        return self.weight(common, 0)*proof if proof is not None else None
 
     def prove_hook(self) -> Optional["Expr"]:
         """Try length-limited coordinates, then recover a hidden pure hook."""
-        proof = self._prove_hook(self.terms)
+        proof = self._prove_factored_hook(self.terms)
         if proof is not None or all(len(p) == 1 or p[1] == 1 for p in self.terms):
             return proof
         hooks = recover_moment_hook(self.coeff)
-        return self._prove_hook(hooks) if hooks else None
+        return self._prove_factored_hook(hooks) if hooks else None
 
     def prove_weighted(self) -> Optional["Expr"]:
         """Try the standard moment representation, then sparse finite-n alternatives."""
