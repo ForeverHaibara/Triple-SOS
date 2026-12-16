@@ -95,6 +95,13 @@ class PartialOrder:
             return x
         return self._wrapper(self, x)
 
+    @staticmethod
+    def unwrap(x: Any) -> Any:
+        """
+        Extract the original DomainElement from a PartialOrderElement.
+        """
+        return x.arg if isinstance(x, PartialOrderElement) else x
+
     def convert(self, x, wrap=True) -> Union['DomainElement','PartialOrderElement']:
         """
         Convert any element.
@@ -316,6 +323,13 @@ class Coeff():
         If `x` is not a DomainElement, use `self.convert`.
         """
         return self._partial_order.wrap(x)
+
+    @staticmethod
+    def unwrap(x: Any) -> Any:
+        """
+        Extract the original DomainElement from a PartialOrderElement.
+        """
+        return x.arg if isinstance(x, PartialOrderElement) else x
 
     def convert(self, x, wrap=True) -> Union['DomainElement', 'PartialOrderElement']:
         """

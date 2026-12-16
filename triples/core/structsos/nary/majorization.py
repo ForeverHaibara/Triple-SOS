@@ -8,9 +8,10 @@ by a stronger criterion specific to the chosen basis.
 """
 from functools import lru_cache
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, TypeVar
-
-from ....utils.expressions.coeff import PartialOrderElement
+from typing import (
+    TYPE_CHECKING, Any, Callable, Dict, Iterable, List,
+    NamedTuple, Optional, Sequence, Tuple, TypeVar
+)
 
 if TYPE_CHECKING:
     from ....utils.expressions import Coeff
@@ -281,13 +282,10 @@ def _partition_order() -> Callable[[_Parts, _Parts], bool]:
     return dominates
 
 
-def _unwrap(value: Any) -> Any:
-    return value.arg if isinstance(value, PartialOrderElement) else value
-
-
 def _raw_projection(
     coeff: "Coeff", result: Optional[Projection[_Parts]],
 ) -> Optional[Projection[_Parts]]:
+    _unwrap = coeff.unwrap
     if result is None:
         return None
     values, moves, positive = result
@@ -397,6 +395,7 @@ def split_hook(
     if split is None:
         return None
     steps, gaps = split
+    _unwrap = coeff.unwrap
     d = coeff.total_degree() if degree is None else degree
     transfers: _Transfers = {}
     second_differences: HookSecondDifferences = []
