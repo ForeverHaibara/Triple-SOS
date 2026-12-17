@@ -5,7 +5,7 @@ from math import comb
 from sympy import QQ
 
 from ..majorization import (
-    difference_coordinates, extract_even_differences, max_weight_bipartite_flow,
+    difference_coordinates, max_weight_bipartite_flow,
     project_chain, project_partition_chain, project_hook, split_differences, unit_transfers,
 )
 
@@ -28,10 +28,6 @@ def test_difference_reconstruction():
                 for i in range(k+1):
                     restored[i+j] += value*(-1)**i*comb(k, i)
             assert restored == row
-
-    # Vanishing value alone does not imply a double root.
-    assert extract_even_differences([1, 0, -1]) == (0, [1, 0, -1])
-    assert extract_even_differences([1, -2, 1, QQ(1, 10**30)])[0] == 0
 
 
 def test_flow_all_cuts():

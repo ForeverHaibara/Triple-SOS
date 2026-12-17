@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
@@ -21,41 +22,63 @@ if TYPE_CHECKING:
     from sympy.polys.rings import PolyElement
 
 
-def adjacent_squares(values: Sequence[Any]) -> Optional[List[Tuple[int, Any, Any]]]:
+AdjacentSquares = Tuple[int, List[Tuple[int, Any, Any]]]
+
+
+def adjacent_squares(values: Sequence[Any]) -> Optional[AdjacentSquares]:
     """Try completing adjacent squares on the nonnegative half-line.
 
-    Given coefficients in ascending order, return triples (k, a, r)
-    representing a*t**k*(1-r*t)**2 with a >= 0. Coefficients must support
-    ordered field arithmetic. Python integer quotients are taken exactly.
-    Return None if a required sign is unknown or this greedy choice fails.
-    For example, the squares in (1+t)*(1-t)**2 overlap and can be missed.
+    For ascending coefficients of f, return (k, blocks) such that
+    ```
+        f(t) = (1-t)**(2*k) * sum(a*t**j*(1-r*t)**2 for j, a, r in blocks).
+    ```
+    First remove common square factors at t = 1, then greedily complete
+    squares with nonnegative weights a. Use ordered field arithmetic or
+    Python integers (with exact quotients). Return None if a needed sign
+    is unknown or the greedy choice fails.
 
-    >>> adjacent_squares([0, 3, -2, 1]) == [(1, 3, QQ(1, 3)), (3, QQ(2, 3), 0)]
+    >>> adjacent_squares([0, 3, -2, 1]) == (0, [(1, 3, QQ(1, 3)), (3, QQ(2, 3), 0)])
     True
-    >>> adjacent_squares([1, -1]) is None
+    >>> adjacent_squares([1, -1, -1, 1])
+    (1, [(0, 1, 0), (1, 1, 0)])
+    >>> adjacent_squares([1, -6, 13, -12, 4]) == (1, [(0, 1, 2)])
+    True
+    >>> adjacent_squares([1, -4, 6, -4, 1])
+    (2, [(0, 1, 0)])
+    >>> adjacent_squares([1, -3, 3, -1]) is None
     True
     >>> adjacent_squares([1, -3, 2]) is None
     True
-    >>> adjacent_squares([1, -1, -1, 1]) is None
-    True
     """
     row = list(values)
+    k = 0
+    while len(row) >= 3:
+        # Divide twice by 1-t. Both remainders must vanish exactly.
+        q = list(accumulate(row))
+        if q[-1]:
+            break
+        q = list(accumulate(q[:-1]))
+        if q[-1]:
+            break
+        row = q[:-1]
+        k += 1
+
     blocks = []
-    for k, a in enumerate(row):
+    for j, a in enumerate(row):
         if not a:
             continue
         if not (a >= 0):
             return None
         r: Any = 0
-        if k+1 < len(row) and row[k+1] < 0:
-            if k+2 == len(row):
+        if j+1 < len(row) and row[j+1] < 0:
+            if j+2 == len(row):
                 return None
-            b = -row[k+1]
+            b = -row[j+1]
             r = QQ(b, 2*a) if isinstance(a, int) and isinstance(b, int) else b/(2*a)
-            row[k+1] = 0
-            row[k+2] -= b*r/2
-        blocks.append((k, a, r))
-    return blocks
+            row[j+1] = 0
+            row[j+2] -= b*r/2
+        blocks.append((j, a, r))
+    return k, blocks
 
 
 T = float

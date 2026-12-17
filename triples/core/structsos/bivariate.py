@@ -6,6 +6,8 @@ from sympy import Add
 if TYPE_CHECKING:
     from sympy import Expr, Poly
 
+    from .univariate import AdjacentSquares
+
 
 def pair_column(k: int, odd: bool) -> List[int]:
     """Coefficients of (a**d + b**d)/(a+b)**odd for d = 2*k + odd.
@@ -46,24 +48,38 @@ def pair_coordinates(values: Sequence[Any], odd: bool) -> List[Any]:
     return result
 
 
-def homogenize_pair_squares(
-    blocks: Sequence[Tuple[int, Any, Any]], degree: int, a: "Expr", b: "Expr",
+def homogenize_adjacent_squares(
+    squares: "AdjacentSquares", degree: int, numer: "Expr", denom: "Expr",
     to_sympy: Callable[[Any], "Expr"],
 ) -> "Expr":
-    """Lift adjacent_squares blocks at t = (a-b)**2/(a*b) without division.
+    """Lift adjacent_squares to denom**degree * q(numer/denom) without division.
 
-    Multiply by (a*b)**(degree//2) and, for odd degree, a+b. This
-    includes the endpoints a*b = 0 and leaves averaging to the caller.
+    Both arguments must be nonnegative for a general block. The target
+    degree may exceed deg(q). A zero ratio denotes a monomial, which
+    needs no extra powers of denom for a linear square.
     """
-    half, odd = divmod(degree, 2)
+    k, blocks = squares
+    if k < 0:
+        raise ValueError("Negative square multiplicity")
     terms = []
-    for k, value, ratio in blocks:
-        root = (a-b)**k
+    for j, value, ratio in blocks:
+        power = degree-2*k-j-2*bool(ratio)
+        if power < 0:
+            raise ValueError("Target degree is too small for the square")
+        term = to_sympy(value)*numer**j*denom**power
         if ratio:
-            root *= a*b-to_sympy(ratio)*(a-b)**2
-        power = half-k-2*bool(ratio)
-        terms.append(to_sympy(value)*(a*b)**power*root**2)
-    return (a+b)**odd*Add(*terms)
+            term *= (denom-to_sympy(ratio)*numer)**2
+        terms.append(term)
+    return (denom-numer)**(2*k)*Add(*terms)
+
+
+def homogenize_pair_squares(
+    squares: "AdjacentSquares", degree: int, a: "Expr", b: "Expr",
+    to_sympy: Callable[[Any], "Expr"],
+) -> "Expr":
+    """Lift pair coordinates at t = (a-b)**2/(a*b), including a*b = 0."""
+    half, odd = divmod(degree, 2)
+    return (a+b)**odd*homogenize_adjacent_squares(squares, half, (a-b)**2, a*b, to_sympy)
 
 
 def homogenize_sos(

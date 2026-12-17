@@ -144,11 +144,11 @@ class EdgeWeight(Dict[_Key, Any]):
         terms = []
         for (degree, tail), row in rows.items():
             values = [coeff.wrap(row.get(k, self.domain.zero)) for k in range(degree//2+1)]
-            blocks = adjacent_squares(values)
-            if blocks is None:
+            squares = adjacent_squares(values)
+            if squares is None:
                 return None
             weight = Mul(*(x**k for x, k in zip(other, tail)))
-            terms.append(weight*homogenize_pair_squares(blocks, degree, a, b, coeff.to_sympy))
+            terms.append(weight*homogenize_pair_squares(squares, degree, a, b, coeff.to_sympy))
         return Add(*terms)
 
 

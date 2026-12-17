@@ -14,7 +14,7 @@ from ..symmetric.basis import orbit_coeffs
 from ..symmetric.moment import (
     PowerSumBasis, SquaredDeviationMoments, deviation_coordinates, power_sum_relations, recover_moment_hook,
 )
-from ..symmetric.edge import _pair_derivative_quotient, integrate_layers, mean_weight_layers
+from ..symmetric.edge import EdgeWeight, _pair_derivative_quotient, integrate_layers, mean_weight_layers
 
 
 @pytest.mark.parametrize('odd', [False, True])
@@ -32,6 +32,24 @@ def test_pair_average(odd, independent):
     assert basis.prove_pairs(budget=0) is None
     proof = basis.prove_pairs()
     assert proof is not None and expand_poly(proof, xs) == poly
+
+
+def test_overlapping_pair_squares():
+    # Both inputs give (1+t)*(1-t)**2 after changing to t = (a-b)**2/(a*b).
+    xs = symbols('x:4')
+    a, b = xs[:2]
+    u, v = (a-b)**2, a*b
+    seed = (u+v)*(u-v)**2
+    coeff = Coeff(Poly(seed, *xs, domain=QQ))
+    orbits = orbit_coeffs(coeff)
+    proof = MonomialBasis(orbits).prove_pairs()
+    assert proof is not None
+    assert orbit_coeffs(Coeff(expand_poly(proof, xs))).rep == orbits.rep
+
+    terms = [((j, 3-j, 0, ()), QQ(c)) for j, c in enumerate([1, -1, -1, 1])]
+    edge = EdgeWeight(QQ, len(xs), terms)
+    proof = edge.prove_pairs(coeff)
+    assert proof is not None and (proof-seed).expand() == 0
 
 
 def test_moment_priority():
@@ -76,6 +94,9 @@ def test_crossing_moment_chains():
     {(0, 2, 4): 1, (0, 3, 3): -1},  # transfer with a spare zero slot
     {(0, 0, 3): 1, (0, 1, 2): -2, (1, 1, 1): 1},  # convex hook
     {(0, 0, 4): 1, (0, 1, 3): -4, (0, 2, 2): 4},  # nonzero pair diagonal
+    # The second-difference row (1, -4, 4) needs (x*C_0 - 2*C_1)**2.
+    {(0, 0, 0, 0, 5): 1, (0, 0, 0, 1, 4): -6, (0, 0, 1, 1, 3): 13,
+     (0, 1, 1, 1, 2): -12, (1, 1, 1, 1, 1): 4},
     # Fourth difference plus a first difference at the truncated boundary.
     {(0, 0, 0, 0, 6): 1, (0, 0, 0, 1, 5): -4, (0, 0, 1, 1, 4): 6, (0, 1, 1, 1, 3): -3},
 ])
@@ -221,6 +242,7 @@ def test_discrete_fast_path():
 
 @pytest.mark.parametrize('coordinates', [
     (0, -1, 9, -24, 20),  # (5-z)*(z-2)**2, padded to degree four
+    (-1, 9, -26, 34, -21, 5),  # (5-z)*(z-1)**4 needs the interval fallback
     (0, 0, -1, 5, 0),     # z*(5-z)
     (1, -4, 6, -4, 1),    # (z-1)**4
     (1, -2, 2),           # positive without a real root
@@ -235,6 +257,15 @@ def test_lift_interval(coordinates):
         for i, c in enumerate(reversed(coordinates))
     )
     assert expand_poly(seed, xs) == expand_poly(expected, xs)
+
+
+def test_hook_sparse_squares():
+    xs = symbols('x:4')
+    x, mu = xs[0], sum(xs)/4
+    coeff = Coeff(Poly(x**6, *xs, domain=QQ))
+    with patch.object(moment, 'prove_univariate', side_effect=AssertionError):
+        seed = moment.prove_moment_hook(coeff, [4, -12, 13, -6, 1])
+    assert (seed-(x-mu)**4*(mu-2*x)**2).expand() == 0
 
 
 def test_interior_negative():

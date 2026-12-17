@@ -3,18 +3,19 @@ from collections import Counter
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, cast
 
-from sympy import Add, Integer, Mul, Poly, S
+from sympy import Add, Rational, Mul, Poly, S
 from sympy.utilities.iterables import partitions
 
 from .basis import ExchangeableBasis, mean_power_counts, orbit_terms, permutation_average
-from ..majorization import extract_common_parts, extract_even_differences
-from ...bivariate import homogenize_sos
+from ..majorization import extract_common_parts
+from ...bivariate import homogenize_adjacent_squares, homogenize_sos
 from ...univariate import IntervalProof, adjacent_squares, prove_univariate
 
 if TYPE_CHECKING:
     from sympy import Expr
 
     from ..majorization import Differences, Parts, Terms
+    from ...univariate import AdjacentSquares
     from .....utils.expressions import Coeff
 
 
@@ -167,7 +168,7 @@ def _interval_squares(poly: Poly, degree: int, xs: Sequence["Expr"]) -> Optional
     mean = Add(*xs)/n
     if poly.eval(0) < 0 or poly.eval(1) < 0 or poly.eval(n) < 0:
         return None
-    interval = (S.Zero, Integer(n))
+    interval = (S.Zero, Rational(n))
     proof = cast(Optional[IntervalProof], prove_univariate(poly, interval, return_type='list'))
     if proof is None:
         return None
@@ -195,8 +196,8 @@ def prove_moment_hook(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional["E
     Thus the two prefix sums from the dominance projection are exactly
     the descending coefficients of a polynomial q. Its nonnegativity on
     [0,n] suffices even when some coefficients are negative. The lifted
-    identity also holds at m = 0 by polynomial continuation. First
-    extract even powers of z-1, which lift to higher even differences.
+    identity also holds at m = 0 by polynomial continuation. Try even
+    powers of z-1 and adjacent squares before the full interval test.
 
     Examples
     --------
@@ -210,19 +211,19 @@ def prove_moment_hook(coeff: "Coeff", coordinates: Sequence[Any]) -> Optional["E
     """
     xs = coeff.gens
     x, mu = xs[0], Add(*xs)/len(xs)
-    order, row = extract_even_differences(coordinates)
-    degree = len(row)-1
+    degree = len(coordinates)-1
     weight: Optional["Expr"]
-    if all(coeff.prove_implicit(v) for v in row):
-        weight = Add(*(coeff.to_sympy(v)*x**(degree-j)*mu**j for j, v in enumerate(row) if v))
+    squares = adjacent_squares([coeff.wrap(v) for v in reversed(coordinates)])
+    if squares is not None:
+        weight = homogenize_adjacent_squares(squares, degree, x, mu, coeff.to_sympy)
     else:
         if not (coeff.is_rational or coeff.domain.is_Algebraic or coeff.domain.is_RR):
             return None
-        q = Poly.from_list(row, x, domain=coeff.domain)
+        q = Poly.from_list(coordinates, x, domain=coeff.domain)
         weight = _interval_squares(q, degree, xs)
         if weight is None:
             return None
-    return (x-mu)**(order+2) * weight
+    return (x-mu)**2 * weight
 
 
 def _sparser_moments(terms: "Terms", n: int, d: int) -> Iterator["Terms"]:
@@ -251,24 +252,19 @@ def _sparser_moments(terms: "Terms", n: int, d: int) -> Iterator["Terms"]:
 
 def _deviation_squares(
     coeff: "Coeff", row: "Terms", pos: int,
-) -> Optional[List[Tuple["Parts", int, Tuple[int, Any, Any]]]]:
-    """Vary one index while fixing the remaining factors.
-
-    Return (tail, order, block) triples. An even difference contributes
-    (x-mu)**order in addition to the square from adjacent_squares.
-    """
+) -> Optional[List[Tuple["Parts", "AdjacentSquares"]]]:
+    """Fix all other indices and certify each resulting row at t = x/mu."""
     groups: Dict[Parts, Dict[int, Any]] = {}
     for key, v in row.items():
         tail = key[:pos]+key[pos+1:]
         groups.setdefault(tail, {})[key[pos]] = v
-    result: List[Tuple[Parts, int, Tuple[int, Any, Any]]] = []
+    result = []
     for tail, weights in groups.items():
-        values = [weights.get(i, coeff.domain.zero) for i in range(max(weights)+1)]
-        order, reduced = extract_even_differences(values)
-        blocks = adjacent_squares([coeff.wrap(v) for v in reduced])
-        if blocks is None:
+        values = [coeff.wrap(weights.get(i, coeff.domain.zero)) for i in range(max(weights)+1)]
+        squares = adjacent_squares(values)
+        if squares is None:
             return None
-        result.extend((tail, order, block) for block in blocks)
+        result.append((tail, squares))
     return result
 
 
@@ -290,7 +286,8 @@ class MomentProducts(ExchangeableBasis):
 
     def power(self, k: int) -> "Expr":
         if k not in self._powers:
-            self._powers[k] = Add(*(self.density(x)*x**k for x in self.xs))/len(self.xs)
+            self._powers[k] = Mul(Rational(1, len(self.xs)),
+                Add(*(self.density(x)*x**k for x in self.xs)), evaluate=(len(self.xs)<=1))
         return self._powers[k]
 
     def weight(self, parts: "Parts", start: int) -> "Expr":
@@ -345,19 +342,31 @@ class SquaredDeviationMoments(MomentProducts):
         return {tuple(j for j in reversed(key) if j): v for key, v in self.row.items()}
 
     def prove_signed_hook(self, coordinates: Sequence[Any]) -> Optional["Expr"]:
-        # A truncated chain ends with a first difference. Keep it out
-        # of the even difference test on the preceding second differences.
+        """Certify a signed combination of second differences on a finite hook.
+
+        With L hooks, A = x*C_0 and B = C_1, the j-th second difference
+        is the average of
+        ```
+            density(x) * x**(degree-L+1) * C_0**(slots-L)
+            * (A-B)**2 * A**(L-3-j) * B**j.
+        ```
+        The final first difference is separate, even for a truncated chain.
+        """
+        length = len(coordinates)+1
+        if length < 3 or not (coordinates[-1] >= 0):
+            return None
         last = coordinates[-1]
-        if not (last >= 0):
+        squares = adjacent_squares(coordinates[:-1])
+        if squares is None:
             return None
-        k, row = extract_even_differences(coordinates[:-1])
-        if not k or not all(v >= 0 for v in row):
-            return None
-        order = k+2
-        differences = [(order, j, v) for j, v in enumerate(row) if v]
+        x = self.xs[0]
+        a, b = x*self.power(0), self.power(1)
+        weight = x**(self.degree-length+1)*self.power(0)**(self.slots-length)
+        seed = homogenize_adjacent_squares(squares, length-3, b, a, self.coeff.to_sympy)
+        proof = permutation_average(self.density(x)*weight*(a-b)**2*seed, self.xs)
         if last:
-            differences.append((1, len(coordinates)-1, last))
-        return self.render_hook(self.degree, differences)
+            proof += self.render_hook(self.degree, [(1, length-2, last)])
+        return proof
 
     def prove(self, budget: int = 100000) -> Optional["Expr"]:
         if all(self.coeff.prove_implicit(v) for v in self.row.values()):
@@ -439,13 +448,13 @@ def _prove_deviation_products(orbits: "Coeff", terms: "Terms") -> Optional["Expr
     d = orbits.total_degree()
     xs = orbits.gens
     x, mu = xs[0], Add(*xs)/len(xs)
-    blocks = []
+    chains = []
     proofs = []
     for rank, row in rows.items():
         for pos in reversed(range(rank)):
             partial = _deviation_squares(orbits, row, pos)
             if partial is not None:
-                blocks.extend(partial)
+                chains.extend(partial)
                 break
         else:
             if rank < 2:
@@ -460,17 +469,15 @@ def _prove_deviation_products(orbits: "Coeff", terms: "Terms") -> Optional["Expr
                 proofs.append(mu**(d-2*rank-degree)*proof)
 
     @lru_cache(None)
-    def moment(j: int, order: int = 0, ratio: Any = 0) -> "Expr":
-        root = (x-mu)**(1+order//2)
-        if ratio:
-            root *= mu-orbits.to_sympy(ratio)*x
-        return permutation_average(x**j*root**2, xs)
+    def moment(j: int) -> "Expr":
+        return permutation_average(x**j*(x-mu)**2, xs)
 
     result = orbits.to_sympy(constant)*mu**d + Add(*proofs)
-    for tail, order, (j, w, ratio) in blocks:
-        power = d-2*(1+len(tail))-sum(tail)-j-order-2*bool(ratio)
+    for tail, squares in chains:
+        degree = d-2*(1+len(tail))-sum(tail)
         weight = Mul(*(moment(k) for k in tail))
-        result += orbits.to_sympy(w)*mu**power*weight*moment(j, order, ratio)
+        seed = homogenize_adjacent_squares(squares, degree, x, mu, orbits.to_sympy)
+        result += weight*permutation_average((x-mu)**2*seed, xs)
     return result
 
 

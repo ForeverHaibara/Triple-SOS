@@ -237,29 +237,6 @@ def split_differences(
     return result
 
 
-def extract_even_differences(values: Sequence[Any]) -> Tuple[int, List[Any]]:
-    """Factor a chain combination into an even difference and a shorter row.
-
-    Return (k, row) such that sum(values[j]*G[j]) = sum(row[j]*D**k G[j]).
-    Equivalently factor (1-t)**k from the generating polynomial. Both
-    boundary coefficients must vanish exactly at each double summation.
-    No signs or division are needed, including for a chain with unknown
-    odd differences.
-
-    >>> extract_even_differences([1, -4, 6, -4, 1])
-    (4, [1])
-    >>> extract_even_differences([1, -3, 3, -1])
-    (2, [1, -1])
-    """
-    row = list(values)
-    while len(row) >= 3:
-        reduced = difference_coordinates(row, 2)
-        if reduced[-1] or reduced[-2]:
-            break
-        row = reduced[:-2]
-    return len(values)-len(row), row
-
-
 def project_chain(
     terms: Iterable[Tuple[_U, Any]], chain: Sequence[_U], dominates: Callable[[_U, _U], bool],
 ) -> Optional[Projection[_U]]:

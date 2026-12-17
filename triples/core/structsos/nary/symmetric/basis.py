@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sympy.polys.rings import PolyElement, PolyRing
 
     from ..majorization import Differences, Move, Parts, Projection, Terms, Transfers
+    from ...univariate import AdjacentSquares
     from .....utils.expressions import Coeff
 
 
@@ -113,7 +114,7 @@ def _pair_candidates(terms: "Terms") -> Iterator[Tuple[int, "Parts"]]:
 
 def decompose_pairs(
     terms: "Terms", budget: int = 100000,
-) -> Optional[Tuple["Projection[Parts]", int, "Parts", List[Tuple[int, Any, Any]]]]:
+) -> Optional[Tuple["Projection[Parts]", int, "Parts", "AdjacentSquares"]]:
     """Try two-part chains from the axis to balance, keeping the other parts fixed.
 
     The projected sum is the coefficient on the diagonal a = b. Keep it
@@ -128,7 +129,7 @@ def decompose_pairs(
     >>> (values, moves, remainder), m, tail, squares = decompose_pairs(terms)
     >>> values == [1, -4, 3] and (m, tail, moves, remainder) == (4, (), [], {})
     True
-    >>> squares == [(2, 1, 0)]
+    >>> squares == (0, [(2, 1, 0)])
     True
 
     For example, the moments of X+Y for two independent uniform draws
@@ -151,9 +152,9 @@ def decompose_pairs(
             continue
         residual, _, _ = projection
         values = pair_coordinates(residual, bool(m%2))
-        blocks = adjacent_squares(values)
-        if blocks is not None:
-            return projection, m, tail, blocks
+        squares = adjacent_squares(values)
+        if squares is not None:
+            return projection, m, tail, squares
     return None
 
 
@@ -276,10 +277,10 @@ class ExchangeableBasis(ABC):
         proof = decompose_pairs(ordered, budget)
         if proof is None:
             return None
-        (values, moves, remainder), m, tail, blocks = proof
+        (values, moves, remainder), m, tail, squares = proof
         base = self.render_dominance(unit_transfers(moves), remainder)
         a, b = self.xs[:2]
-        pair = homogenize_pair_squares(blocks, m, a, b, self.coeff.to_sympy)
+        pair = homogenize_pair_squares(squares, m, a, b, self.coeff.to_sympy)
         weight = self.weight(tail, 2)
         seed = weight*pair/2
         surplus = sum(values)
