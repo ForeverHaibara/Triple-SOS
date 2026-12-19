@@ -7,16 +7,16 @@ from ....utils.expressions import Coeff
 from ....utils.monomials import verify_symmetry
 
 
-def structsos_nvars_quartic_symmetric(poly, real=True):
+def structsos_nary_quartic_symmetric(poly, real=True):
     """
     Solve a homogeneous quartic symmetric polynomial inequality on real numbers for nvars >= 4.
     """
     is_sym = poly.is_symmetric() if isinstance(poly, Coeff) else verify_symmetry(poly, "sym")
     if is_sym and poly.total_degree() == 4:
-        return _structsos_nvars_quartic_symmetric_sdp(Coeff(poly))
+        return _structsos_nary_quartic_symmetric_sdp(Coeff(poly))
 
 
-def _structsos_nvars_quartic_symmetric_sdp(coeff: Coeff):
+def _structsos_nary_quartic_symmetric_sdp(coeff: Coeff):
     """
     If a symmetric quartic polynomial is SOS, then it can be written in the form of
     ```

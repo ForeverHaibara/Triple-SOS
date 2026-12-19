@@ -5,7 +5,7 @@ from ....utils.expressions import CyclicSum
 if TYPE_CHECKING:
     from ....utils.expressions import Coeff
 
-def structsos_nvars_linear(coeff: "Coeff", **kwargs):
+def structsos_nary_linear(coeff: "Coeff", **kwargs):
     """
     Solve a linear inequality. Supports non-homogeneous polynomials also.
 

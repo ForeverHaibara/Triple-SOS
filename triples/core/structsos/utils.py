@@ -8,7 +8,7 @@ Solver decorators:
 """
 
 from functools import wraps
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union, Any
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union, Any
 
 from sympy import (
     QQ, RR, Add, Expr, Integer, MatrixBase, Mul, Poly,
@@ -390,19 +390,43 @@ def structsos_reorder_symmetry(groups: Tuple[int, ...]) -> Callable:
     Parameters
     ----------
     groups : Tuple[int, ...]
-        The degree of each symmetric group. E.g., when there are four variables
-        and `groups = (3, 1)`, it makes the resulting polynomial symmetric with
-        respect to the first three variables and then calls the solver.
+        The number of generators in each symmetric group. For four variables,
+        `(3, 1)` puts the symmetric triple first. A trailing `-1` fills the last
+        group with all remaining generators, for example `(2, -1)`.
+
+    Examples
+    --------
+    >>> from sympy.abc import a, b, c, d, e
+    >>> @structsos_reorder_symmetry((2, -1))
+    ... def paired_generators(coeff):
+    ...     return coeff.gens
+    >>> f = (a**2+b**2 + 2*(c**2+d**2+e**2)).as_poly(a,c,d,b,e)
+    >>> paired_generators(Coeff(f))
+    (a, b, c, d, e)
+    >>> g = (a*b+c*d+e**2).as_poly(a,b,c,d,e)
+    >>> paired_generators(Coeff(g)) is None
+    True
     """
+    fill_last = bool(groups) and groups[-1] == -1
+    if any(size <= 0 for size in groups[:-1]) or groups[-1] < -1:
+        raise ValueError("Expected positive group sizes and an optional trailing -1")
+    fixed_size = sum(groups[:-1]) if fill_last else sum(groups)
+
     def wrapper(solver: Callable) -> Callable:
         @wraps(solver)
         def _wrapped_solver(poly: Union[Poly, Coeff], *args, need_reorder=True, **kwargs):
             if not need_reorder:
                 return solver(poly, *args, **kwargs)
 
-            is_sym, reorder = _reorder_helper(poly)
-
             n = len(poly.gens)
+            if fill_last and n >= fixed_size:
+                sizes = groups[:-1] + (n - fixed_size,)
+            elif (not fill_last) and n == fixed_size:
+                sizes = groups
+            else:
+                return None
+
+            is_sym, reorder = _reorder_helper(poly)
             ufs = {i: i for i in range(n)}
             for i in range(n):
                 for j in range(i+1, n):
@@ -411,24 +435,22 @@ def structsos_reorder_symmetry(groups: Tuple[int, ...]) -> Callable:
                     if is_sym(Permutation(size=n)(i, j)):
                         ufs[ufsfind(ufs, j)] = ufsfind(ufs, i)
 
-            blocks = {i: [] for i in range(n) if ufsfind(ufs, i) == i}
+            classes: Dict[int, List[int]] = {i: [] for i in range(n) if ufsfind(ufs, i) == i}
             for i in range(n):
-                blocks[ufsfind(ufs, i)].append(i)
-            blocks = list(blocks.values())
+                classes[ufsfind(ufs, i)].append(i)
+            blocks = list(classes.values())
             ufs_size = [len(b) for b in blocks]
 
-            partition = []
             try:
-                partition = block_partition(ufs_size, groups)
+                partition = block_partition(ufs_size, sizes)
             except ValueError:
                 return None
 
             inds = []
-            for g, p in zip(groups, partition):
+            for g, p in zip(sizes, partition):
                 inds.extend(blocks[p][:g])
                 blocks[p] = blocks[p][g:]
-            new_coeff = reorder(inds)
-            return solver(new_coeff, *args, **kwargs)
+            return solver(reorder(inds), *args, **kwargs)
         return _wrapped_solver
     return wrapper
 

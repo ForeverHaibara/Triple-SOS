@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Union
 from sympy import construct_domain
 from sympy.polys.polyerrors import BasePolynomialError
 
-from .nvars import structural_sos_nvars
+from .nary import structural_sos_nary
 from .pivoting import structural_sos_2vars
 from .quaternary import structural_sos_4vars
 from .ternary import structural_sos_3vars
@@ -18,6 +18,21 @@ if TYPE_CHECKING:
 
 
 class StructuralSOSSolver(ProofNode):
+    """
+    A rule-based expert system to solve polynomial inequalities in specific structures.
+    Most algorithms run in O(1) or linear time.
+
+    ### Domains
+
+    Currently, all inputs to `StructuralSOS` are homogenized. The domains
+    are always reformulated to be non-symbolic unless there is a bad input.
+    Some internal solvers also use `Coeff` to cast the domain to a field.
+    Hence the considered domains are `QQ`/`AlgebraicField`/`RR`. There is a finite
+    support for `RR` due to numerical instability.
+
+    Still, a few subsolvers are designed to be compatible with symbolic domains
+    (`PolynomialRing`/`FractionField`) in the future.
+    """
     def explore(self, configs):
         if self.state == 0:
             problem, _homogenizer = self.problem.homogenize()
@@ -159,7 +174,7 @@ def _structural_sos(problem: "InequalityProblem") -> "Expr":
         solution = structural_sos_4vars(problem)
 
     if solution is None and nvars > 3:
-        solution = structural_sos_nvars(problem)
+        solution = structural_sos_nary(problem)
 
     # if solution is None:
     #     solution = structural_sos_constrained(problem)

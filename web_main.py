@@ -143,18 +143,19 @@ def preprocess():
 
 def chained_actions(sid, **kwargs):
     actions = kwargs.get("actions", [])
+    # Root finding is an independent diagnostic and can outlast the proof.
+    if "sos" in actions:
+        _solve_and_emit_sos(sid, **kwargs)
+
     if "findroot" in actions:
-        roots = _findroots(sid,
-            kwargs["expr"],
-            timestamp = kwargs.get("timestamp", 0),
-        )
-        # Do not push the roots to the args of sum_of_squares,
-        # since the roots are found without constraints.
+        try:
+            _findroots(sid, kwargs["expr"], timestamp=kwargs.get("timestamp", 0))
+        except Exception:
+            app.logger.exception("Failed to find roots")
 
-    if not ("sos" in actions):
-        return
 
-    solution = None
+def _solve_and_emit_sos(sid, **kwargs):
+    timestamp = kwargs.get("timestamp", 0)
     try:
         from triples.gui.sos_manager import SOSManager
 
@@ -175,35 +176,31 @@ def chained_actions(sid, **kwargs):
             ] if key in sos_configs
             }
         )
-    except Exception as e:
-        pass
-    finally:
-        if solution is None:
-            # tell the client that the SOS terminated
-            socketio.emit(
-                "sos", {
-                    "latex": "", 
-                    "txt": "", 
-                    "formatted": "", 
-                    "success": False,
-                    "timestamp": kwargs.get("timestamp", 0),
-                },
-                to=sid
+        if solution is not None:
+            result_configs = kwargs.get("result_configs", {})
+            _emit_sos_result(
+                sid,
+                solution,
+                gens=kwargs["gens"],
+                symmetry=kwargs["perm"],
+                timestamp=timestamp,
+                **{key: result_configs[key] for key in [
+                    "rewrite_symmetry",
+                    "to_string_configs",
+                ] if key in result_configs
+                }
             )
+            return
+    except Exception:
+        app.logger.exception("Failed to solve or format SOS result")
 
-    if solution is not None:
-        result_configs = kwargs.get("result_configs", {})
-        _emit_sos_result(sid,
-            solution,
-            gens = kwargs["gens"],
-            symmetry = kwargs["perm"],
-            timestamp = kwargs.get("timestamp", 0),
-            **{key: result_configs[key] for key in [
-                "rewrite_symmetry",
-                "to_string_configs",
-            ] if key in result_configs
-            }
-        )
+    socketio.emit("sos", {
+        "latex": "",
+        "txt": "",
+        "formatted": "",
+        "success": False,
+        "timestamp": timestamp,
+    }, to=sid)
 
 
 def _findroots(
@@ -318,6 +315,9 @@ def index():
 
 
 if __name__ == '__main__':
+    # Load the symbolic dependencies before accepting the first request.
+    from triples.gui.sos_manager import SOSManager
+
     # For deployment, please also configure the "host" variable in triples.html!!!
     DEPLOY = False
 
@@ -325,8 +325,6 @@ if __name__ == '__main__':
     PORT = 5000
 
     if DEPLOY:
-        from triples.gui.sos_manager import SOSManager
-
         HOST = '0.0.0.0'
 
         SOSManager.verbose = False

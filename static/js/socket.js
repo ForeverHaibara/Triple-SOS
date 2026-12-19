@@ -1,5 +1,10 @@
 let socket = null;
 let socket_callbacks = [];
+
+function isRootFindingEnabled(){
+    return document.getElementById('setting_sos_findRoots')?.checked !== false;
+}
+
 function connectSocket(callback, onError = showBackendPrompt){
     if (socket !== null && socket.connected){
         if (typeof callback === 'function') {
@@ -46,6 +51,7 @@ function connectSocket(callback, onError = showBackendPrompt){
     });
 
     socket.on('findroots', function(data){
+        if (!isRootFindingEnabled()) return;
         const roots = data.rootsinfo;
         const trunc = roots.slice(0, Math.min(5, roots.length));
         let roots_string = 'Local Minima Approx:<br>' +

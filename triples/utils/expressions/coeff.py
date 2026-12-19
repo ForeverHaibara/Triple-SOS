@@ -1,6 +1,7 @@
-from typing import Union, List, Tuple, Optional, Callable, Iterator, TYPE_CHECKING
+from typing import Any, Union, List, Tuple, Optional, Callable, Iterator, TYPE_CHECKING
 
 from sympy import Poly, Expr, Basic, Symbol, Rational
+from sympy import true as SYMPY_TRUE
 from sympy import MutableDenseMatrix as Matrix
 from sympy.polys.rings import PolyElement
 from sympy.polys.matrices import DomainMatrix
@@ -21,6 +22,7 @@ default_prover = lambda x: (x if (x >= 0) else None)
 default_prover_implicit = lambda x: x >= 0
 identity1 = lambda self, x: x
 
+
 class PartialOrder:
     """
     Partial order on a domain. Supports a callback function to
@@ -29,11 +31,12 @@ class PartialOrder:
     >>> from sympy import Symbol, QQ, count_roots
     >>> x = Symbol("x", real=True)
 
-    Define a prover to check whether a univariate polynomial
-    is positive over reals. Returns itself if yes. Below we use
-    `.as_expr()` to convert an element in `QQ[x]` to sympy `Expr`.
+    Define a prover to check whether a univariate polynomial is positive
+    over the reals. A successful prover returns a certificate usable in
+    arithmetic with SymPy expressions. Here we use `.as_expr()` to convert
+    an element in `QQ[x]` to a certificate.
 
-    >>> prover = lambda p: p if count_roots(p.as_expr()) == 0 and p(0) > 0 else None
+    >>> prover = lambda p: p.as_expr() if count_roots(p.as_expr()) == 0 and p(0) > 0 else None
     >>> po = PartialOrder(QQ[x], prover, wrapper=PartialOrderElement)
     >>> po.convert(x**4 + 1), po.convert(x)
     (PartialOrderElement(x**4 + 1), PartialOrderElement(x))
@@ -63,7 +66,7 @@ class PartialOrder:
     False
     """
     domain: 'Domain'
-    _prover: Callable[[object], Optional[Expr]]
+    _prover: Callable[[Any], Optional[Any]]
     _prover_implicit: Callable[[object], Optional[bool]]
     _wrapper: Callable[['PartialOrder', object], object]
     def __init__(self, domain: 'Domain', prover=None, prover_implicit=None, wrapper=None):
@@ -72,7 +75,8 @@ class PartialOrder:
         self._prover_implicit = prover_implicit if prover_implicit is not None else (lambda x: self._prover(x) is not None)
         self._wrapper = wrapper if wrapper is not None else identity1
 
-    def prove(self, x) -> Optional[Expr]:
+    def prove(self, x: Any) -> Optional[Any]:
+        """Return a SymPy-compatible certificate, or None if uncertified."""
         if isinstance(x, PartialOrderElement):
             x = x.arg
         return self._prover(x)
@@ -90,6 +94,13 @@ class PartialOrder:
         if isinstance(x, PartialOrderElement):
             return x
         return self._wrapper(self, x)
+
+    @staticmethod
+    def unwrap(x: Any) -> Any:
+        """
+        Extract the original DomainElement from a PartialOrderElement.
+        """
+        return x.arg if isinstance(x, PartialOrderElement) else x
 
     def convert(self, x, wrap=True) -> Union['DomainElement','PartialOrderElement']:
         """
@@ -111,28 +122,14 @@ class PartialOrder:
     @classmethod
     def from_domain(cls, domain: 'Domain') -> 'PartialOrder':
         """Create a PartialOrder from a Domain."""
-        if domain.is_QQ or domain.is_RR or domain.is_EXRAW or domain.is_RR or domain.is_CC:
-            _prover = default_prover
-            _prover_implicit = default_prover_implicit
-            _wrapper = identity1
-        elif domain.is_Algebraic or domain.is_Poly or domain.is_Frac:
-            def _algebraic_prover(x):
-                z = domain.to_sympy(x)
-                return x if z >= 0 else None
-            def _algebraic_prover_implicit(x):
-                return domain.to_sympy(x) >= 0
-            _prover = _algebraic_prover
-            _prover_implicit = _algebraic_prover_implicit
-            _wrapper = PartialOrderElement
-
-        else:
-        # if domain.is_Poly or domain.is_Frac:
-        #     self._prover = lambda x: x
-        #     self._prover_implicit = lambda x: True
-            _prover, _prover_implicit = default_prover, default_prover_implicit
-            _wrapper = PartialOrderElement
-
-        return cls(domain, _prover, _prover_implicit, _wrapper)
+        if domain.is_QQ or domain.is_RR or domain.is_EXRAW or domain.is_CC:
+            return cls(domain, default_prover, default_prover_implicit)
+        if domain.is_Algebraic or domain.is_Poly or domain.is_Frac:
+            def prove(x):
+                expr = domain.to_sympy(x)
+                return expr if (expr >= 0) is SYMPY_TRUE else None
+            return cls(domain, prover=prove, wrapper=PartialOrderElement)
+        return cls(domain, default_prover, default_prover_implicit, PartialOrderElement)
 
     def from_rep(self, rep: PolyElement) -> 'Coeff':
         """Create a Coeff instance from rep"""
@@ -308,7 +305,13 @@ class Coeff():
     def as_matrix(self, rep: List[List], shape: Tuple[int, int]) -> Matrix:
         return self._partial_order.as_matrix(rep, shape)
 
-    def prove(self, x) -> Optional[Expr]:
+    def prove(self, x: Any) -> Optional[Any]:
+        """Return a certificate usable in arithmetic with a SymPy Expr.
+
+        Accept a coefficient domain element or a PartialOrderElement. Return
+        None if the coefficient cannot be certified as nonnegative. A
+        certificate can be a SymPy Expr or a compatible native domain value.
+        """
         return self._partial_order.prove(x)
 
     def prove_implicit(self, x) -> Optional[bool]:
@@ -320,6 +323,13 @@ class Coeff():
         If `x` is not a DomainElement, use `self.convert`.
         """
         return self._partial_order.wrap(x)
+
+    @staticmethod
+    def unwrap(x: Any) -> Any:
+        """
+        Extract the original DomainElement from a PartialOrderElement.
+        """
+        return x.arg if isinstance(x, PartialOrderElement) else x
 
     def convert(self, x, wrap=True) -> Union['DomainElement', 'PartialOrderElement']:
         """
@@ -431,6 +441,9 @@ class Coeff():
         if ring == self.ring:
             return self
         return self.from_rep(self.rep.set_ring(ring))
+
+    def __bool__(self):
+        return bool(self.rep)
 
     def __add__(self, other) -> 'Coeff':
         if isinstance(other, Poly):
@@ -734,7 +747,7 @@ class PartialOrderElement:
         return NotImplemented
 
     def __bool__(self):
-        return self.arg != 0
+        return bool(self.arg)
 
     def __hash__(self):
         return hash(self.arg)
