@@ -1,4 +1,4 @@
-from typing import Tuple, Union, Optional, overload
+from typing import Tuple, Union, Optional, overload, TYPE_CHECKING
 
 import numpy as np
 from numpy import ndarray
@@ -8,6 +8,11 @@ from sympy import Matrix, MatrixBase, Expr, RR, Integer, Float, re
 from sympy.matrices.repmatrix import RepMatrix
 
 from .matop import rep_matrix_from_list
+
+
+if TYPE_CHECKING:
+    from sympy.polys.domains import Domain
+
 
 @overload
 def congruence(M: Matrix, perturb: Union[bool, float]=False,
@@ -19,7 +24,7 @@ def congruence(M: ndarray, perturb: Union[bool, float]=False,
 def congruence(M, perturb=0., upper=True, signfunc=None):
     """
     Compute the decomposition of a positive semidefinite matrix M:
-    `M = U.T @ diag(S) @ U` where `S` is stored as a (column) vector.
+    `M = U.T @ diag(D) @ U` where `D` is stored as a (column) vector.
     The input M must be symmetric and real, which users should ensure by themselves.
     If M is not positive semidefinite, return None.
 
@@ -47,7 +52,7 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
     -------
     U : Matrix | ndarray
         Upper triangular matrix.
-    S : Matrix | ndarray
+    D : Matrix | ndarray
         Diagonal vector (1D array).
 
     Return None if M is not positive semidefinite.
@@ -61,7 +66,7 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
     [  1, 1/2, 1/3],
     [1/2, 1/3, 1/4],
     [1/3, 1/4, 1/5]])
-    >>> U, S = congruence(hilbert); U, S
+    >>> U, D = congruence(hilbert); U, D
     (Matrix([
     [1, 1/2, 1/3],
     [0,   1,   1],
@@ -69,7 +74,7 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
     [    1],
     [ 1/12],
     [1/180]]))
-    >>> U.T @ Matrix.diag(*S) @ U == hilbert
+    >>> U.T @ Matrix.diag(*D) @ U == hilbert
     True
 
     The function also supports positive semidefinite matrices.
@@ -101,8 +106,8 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
 
     Set `upper=False` to allow the matrix U not to be upper triangular.
     This may be more numerically stable for numerical matrices. The
-    relation M = U.T @ diag(S) @ U still holds up to a small numerical error.
-    >>> U, S = congruence(M, perturb=1e-8, upper=False); U, S # doctest: +SKIP
+    relation `M = U.T @ diag(D) @ U` still holds up to a small numerical error.
+    >>> U, D = congruence(M, perturb=1e-8, upper=False); U, D # doctest: +SKIP
     (Matrix([
     [-0.866025403632494, 0.500000000263177],
     [ 0.500000000263177, 0.866025403632494]]), Matrix([
@@ -128,6 +133,8 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
         if (not domain.is_Exact) or ((domain.is_EX or domain.is_EXRAW) and M.has(Float)):
             return _congruence_numerically(M, perturb=perturb, upper=upper)
         # if domain.is_Exact: # and domain.is_Numerical:
+        if domain.is_QQ and (not upper):
+            return _congruence_on_exact_domain_with_pivoting(M, signfunc=signfunc)
         return _congruence_on_exact_domain(M, signfunc=signfunc)
     # if isinstance(M, MatrixBase):
     #     if M.has(Float):
@@ -139,31 +146,43 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
     M = M.copy()
     n = M.shape[0]
     if isinstance(M[0,0], Expr):
-        U, S = Matrix.zeros(n), Matrix.zeros(n, 1)
+        U, D = Matrix.zeros(n), Matrix.zeros(n, 1)
         # if isinstance(M, RepMatrix):
         #     M = Matrix._fromrep(M._rep.convert_to(M._rep.domain.get_field()))
         #     U = Matrix._fromrep(U._rep.convert_to(M._rep.domain))
         #     S = Matrix._fromrep(S._rep.convert_to(M._rep.domain))
         one = Integer(1)
     else:
-        U, S = np.zeros((n,n)), np.zeros(n)
+        U, D = np.zeros((n,n)), np.zeros(n)
         one = 1
     for i in range(n-1):
         sgn = signfunc(M[i,i])
         if sgn > 0:
-            S[i] = M[i,i]
-            U[i,i+1:] = M[i,i+1:] / (S[i])
+            D[i] = M[i,i]
+            U[i,i+1:] = M[i,i+1:] / (D[i])
             U[i,i] = one
-            M[i+1:,i+1:] -= U[i:i+1,i+1:].T @ (U[i:i+1,i+1:] * S[i]) # type: ignore
+            M[i+1:,i+1:] -= U[i:i+1,i+1:].T @ (U[i:i+1,i+1:] * D[i]) # type: ignore
         elif sgn < 0:
             return None
         elif sgn == 0 and any(signfunc(_) != 0 for _ in M[i+1:,i]):
             return None
     U[-1,-1] = one
-    S[-1] = M[-1,-1]
-    if signfunc(S[-1]) < 0:
+    D[-1] = M[-1,-1]
+    if signfunc(D[-1]) < 0:
         return None
-    return U, S
+    return U, D
+
+
+def _get_sign_func(domain: "Domain", signfunc=None):
+    zero = domain.zero
+    if signfunc is None:
+        if domain.is_QQ or domain.is_ZZ:
+            _signfunc = lambda x: 0 if x == zero else (1 if x > 0 else -1)
+        else:
+            _signfunc = lambda x: 0 if x == zero else (1 if re(domain.to_sympy(x)) > 0 else -1)
+    else:
+        _signfunc = lambda x: signfunc(domain.to_sympy(x)) # convert to sympy first
+    return _signfunc
 
 
 def _congruence_on_exact_domain(M: RepMatrix, signfunc=None) -> Optional[Tuple[RepMatrix, RepMatrix]]:
@@ -180,22 +199,16 @@ def _congruence_on_exact_domain(M: RepMatrix, signfunc=None) -> Optional[Tuple[R
     n, domain, MM = dM.shape[0], dM.domain, dM.rep.to_list()
     one, zero = domain.one, domain.zero
 
-    if signfunc is None:
-        if domain.is_QQ or domain.is_ZZ:
-            _signfunc = lambda x: 0 if x == zero else (1 if x > 0 else -1)
-        else:
-            _signfunc = lambda x: 0 if x == zero else (1 if re(domain.to_sympy(x)) > 0 else -1)
-    else:
-        _signfunc = lambda x: signfunc(domain.to_sympy(x)) # convert to sympy first
+    _signfunc = _get_sign_func(domain, signfunc)
 
-    S = [zero] * n
+    D = [zero] * n
     U = [[zero for _ in range(n)] for __ in range(n)]
     for i in range(n):
         Mi, Ui = MM[i], U[i]
         p = Mi[i]
         sgn = _signfunc(p)
         if sgn > 0:
-            S[i] = p
+            D[i] = p
             Ui[i] = one
 
             # # The vectorized version:
@@ -218,9 +231,73 @@ def _congruence_on_exact_domain(M: RepMatrix, signfunc=None) -> Optional[Tuple[R
             if any(Mi[j] != zero for j in range(i+1, n)):
                 return None
 
-    U = rep_matrix_from_list(U, (n, n), domain)
-    S = rep_matrix_from_list(S, n, domain)
-    return U, S
+    _U = rep_matrix_from_list(U, (n, n), domain)
+    _D = rep_matrix_from_list(D, n, domain)
+    return _U, _D
+
+
+def _congruence_on_exact_domain_with_pivoting(M: RepMatrix, signfunc=None) -> Optional[Tuple[RepMatrix, RepMatrix]]:
+    """
+    Compute the decomposition of a positive semidefinite matrix M:
+    `M = U.T @ diag(D) @ U` where `D` is stored as a (column) vector.
+
+    Select pivots wisely to keep the numerator and denominator small.
+    """
+    dM = M._rep.to_field()
+    n, domain, MM = dM.shape[0], dM.domain, dM.rep.to_list()
+    zero = domain.zero
+
+    _signfunc = _get_sign_func(domain, signfunc)
+
+    if domain.is_QQ:
+        key = lambda x: max(abs(x.numerator), x.denominator)
+    else:
+        key = lambda x: 0
+
+    A = []
+    D = []
+    remaining = list(range(n))
+
+    while remaining:
+        zeros = []
+        for i in remaining:
+            row = MM[i]
+            if row[i] == zero:
+                if any(row[j] != zero for j in remaining):
+                    return None
+                zeros.append(i)
+        for z in zeros:
+            remaining.remove(z)
+
+        if not remaining:
+            break
+
+        i = min(remaining, key=lambda i: key(MM[i][i]))
+        d = MM[i][i]
+
+        if _signfunc(d) < 0:
+            return None
+
+        row = [zero] * n
+        for j in remaining:
+            row[j] = MM[i][j] / d
+
+        A.append(row)
+        D.append(d)
+
+        remaining.remove(i)
+
+        for k, j in enumerate(remaining):
+            mij = MM[i][j]
+            for l in remaining[k:]:
+                MM[j][l] = MM[l][j] = MM[j][l] - mij * row[l]
+
+    A.extend([[zero] * n for _ in range(n - len(A))])
+    D.extend([zero] * (n - len(D)))
+
+    _A = rep_matrix_from_list(A, (n, n), domain)
+    _D = rep_matrix_from_list(D, n, domain)
+    return _A, _D
 
 
 def silent_chol(M: ndarray) -> Optional[ndarray]:
@@ -276,14 +353,14 @@ def _congruence_numerically(M, perturb=0., upper=True):
                 if U is not None or eps > perturb:
                     break
                 U = silent_chol(M + npeye*eps)
-        S = np.ones((n,), dtype=float)
+        D = np.ones((n,), dtype=float)
     else:
         if perturb is True or perturb is False:
             perturb = int(perturb)
-        S, U = eigh(M)
-        if np.min(S) < -perturb:
+        D, U = eigh(M)
+        if np.min(D) < -perturb:
             return None
-        S = np.where(S < 0, 0., S)
+        D = np.where(D < 0, 0., D)
 
     if U is None:
         return None
@@ -291,5 +368,5 @@ def _congruence_numerically(M, perturb=0., upper=True):
     if is_sympy:
         conv = RR.convert
         U = rep_matrix_from_list([[conv(_) for _ in row] for row in U.tolist()], (n, n), RR)
-        S = rep_matrix_from_list([conv(_) for _ in S.flatten().tolist()], n, RR)
-    return U, S
+        D = rep_matrix_from_list([conv(_) for _ in D.flatten().tolist()], n, RR)
+    return U, D
