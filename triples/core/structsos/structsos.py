@@ -32,6 +32,13 @@ class StructuralSOSSolver(ProofNode):
 
     Still, a few subsolvers are designed to be compatible with symbolic domains
     (`PolynomialRing`/`FractionField`) in the future.
+
+
+    ### Doctests
+
+    Doctests of `StructuralSOS` begin with the marker `=>`. They
+    are automatically collected and tested. For more syntax details, see
+    `triples.testing.doctest_parser`.
     """
     def explore(self, configs):
         if self.state == 0:
