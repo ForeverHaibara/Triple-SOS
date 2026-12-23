@@ -1,12 +1,14 @@
 from typing import TYPE_CHECKING
 
 from sympy import Add, Integer
+from sympy.polys.matrices.domainmatrix import DomainMatrix
 
 # from .sextic_symmetric import _restructure_quartic_polynomial
 from .quartic import structsos_quartic_param
 from .quintic_symmetric import structsos_quintic_symmetric
 from .utils import structsos_handle_uncentered
 from ..utils import (
+    congruence_solve,
     intervals,
     quadratic_weighting,
     sum_y_exprs,
@@ -86,10 +88,14 @@ def structsos_octic_symmetric(coeff, real=True):
         return solution
 
     if coeff((8,0,0)) == 0 and coeff((7,1,0)) == 0:
-        return _structsos_octic_symmetric_hexagon(coeff)
+        solution = _structsos_octic_symmetric_hexagon(coeff)
+        if solution is not None:
+            return solution
+        if coeff.poly111() == 0:
+            return _structsos_octic_symmetric_hexagon_lift(coeff)
 
 
-def _hexagon_parameters(coeff: 'Coeff', boundaries):
+def _simple_parameters(coeff: 'Coeff', boundaries):
     """Try simple points first, then the sign boundaries of the PSD conditions."""
     one = coeff.domain.one
     yield coeff.domain.zero
@@ -132,7 +138,7 @@ def _hexagon_regular_kernels(coeff: 'Coeff', form, w1, w2, w4):
     for H, U, V in curves:
         X, Y = (U - z*H)/3, (V - z*H)/3
         rho, a, b, c = _hexagon_residual(form, r, H, X, Y, U, H**2)
-        for point in _hexagon_parameters(coeff, [rho, a, c, a*c - b**2]):
+        for point in _simple_parameters(coeff, [rho, a, c, a*c - b**2]):
             den = H.evaluate(0, point)
             if den:
                 yield r, one, X.evaluate(0, point)/den, Y.evaluate(0, point)/den, z
@@ -170,7 +176,7 @@ def _hexagon_flat_kernels(coeff: 'Coeff', form, w1):
         # Squared radii. The intervals meet iff gap >= 0 or
         # 4*radius1*radius2 >= gap^2, provided slack >= 0.
         gap = radius1 + radius2 - (b*U/c + one/3)**2
-        points = _hexagon_parameters(coeff, [slack, gap, 4*radius1*radius2 - gap**2])
+        points = _simple_parameters(coeff, [slack, gap, 4*radius1*radius2 - gap**2])
 
     for t in points:
         if coeff.wrap(t) <= 0:
@@ -388,6 +394,204 @@ def _structsos_octic_symmetric_hexagon(coeff: 'Coeff'):
 
 
     return None
+
+
+def _octic_lift_bases(coeff: "Coeff", sextics, cubics):
+    """Restrict each square by the real zeros on the symmetric axis.
+
+    Write `F(x+1,x+t,x-t) = f0(x) + f2(x)*t^2 + f4(x)*t^4 + ...`
+    This chart includes (1,0,0) at `x=0`, and `D = 4*t^2*(1-t^2)^2`.
+    All conditions at conjugate roots are imposed together by remainders.
+    """
+    K = coeff.domain
+    x, t, c = coeff.ring.gens
+    chart = [(x, x+1), (t, x+t), (c, x-t)]
+
+    def expand_axis(poly, order):
+        g = poly.compose(chart).drop(c)
+        return [g.coeff_wrt(1, i).drop(1) for i in range(0, order+1, 2)]
+
+    f0, f2, f4 = expand_axis(coeff.rep, 4)
+    if not f0 or f0.degree() > 6:
+        return [], []
+
+    # x^2 divides f0. The remaining degree is at most four, hence any
+    # other repeated roots come from factors of degree at most two.
+    x = f0.ring.gens[0]
+    quotient, rem = f0.div(x**2)
+    if rem:
+        return [], []
+    divisor = roots = x
+    for g, mult in quotient.sqf_list()[1]:
+        if mult < 2:
+            continue
+        if g.degree() == 2:
+            disc = g.get((1,), K.zero)**2 - 4*g.LC*g.get((0,), K.zero)
+            if coeff.wrap(disc) < 0:
+                continue
+        divisor *= g**(mult//2)
+        roots = roots.lcm(g)
+
+    # At roots of transverse, each cubic vanishes. If the coefficient
+    # A*u^2+B*u+C of t^4 after x -> x+u*t^2 has a double root, a sextic
+    # S must also satisfy 2*A*S2-B*S0' = 0 there. Clear 2*A before
+    # reducing modulo the factor, so even multiple roots need no division.
+    transverse = roots.gcd(f2)
+    A2, B = f0.diff(0).diff(0), f2.diff(0)
+    tangent = transverse.gcd(2*A2*f4 - B**2)
+
+    # On the axis M has degree <= 2, so deg(S0) <= 1 + deg(f0)//2.
+    # The sextic basis has axis degrees 4,3,2,1,0,0 in this order.
+    sextics = sextics[3 - f0.degree()//2:]
+    if len(sextics) - divisor.degree() - tangent.degree() > 3:
+        return [], []
+
+    def reduce_basis(basis, degree):
+        columns = []
+        for poly in basis:
+            if degree == 3:
+                conditions = [(expand_axis(poly, 0)[0], transverse)]
+            else:
+                s0, s2 = expand_axis(poly, 2)
+                conditions = [(s0, divisor), (A2*s2 - B*s0.diff(0), tangent)]
+            column = []
+            for g, mod in conditions:
+                rem = g.rem(mod)
+                column.extend(rem.get((i,), K.zero) for i in range(mod.degree()))
+            columns.append(column)
+        if not columns[0]:
+            return basis
+        mat = DomainMatrix(columns, (len(basis), len(columns[0])), K)
+        kernel = mat.transpose().nullspace().rep.to_list()
+        return [sum(p.mul_ground(v) for p, v in zip(basis, row) if v).monic() for row in kernel]
+
+    return reduce_basis(sextics, 6), reduce_basis(cubics, 3)
+
+
+def _octic_lift_pencil(coeff: "Coeff", multipliers, blocks):
+    """Match coefficients in `M*f = S'QS + D*T'RT` and normalize x+y=1."""
+    K = coeff.domain
+    columns = [-m*coeff.rep for m in multipliers]
+    for factor, basis in blocks:
+        for i, p in enumerate(basis):
+            columns.extend(factor*p*q*(1 if i == j else 2) for j, q in enumerate(basis[:i+1]))
+    # One representative of each orbit of degree 12.
+    monoms = [(12-j-k, j, k) for k in range(5) for j in range(k, (12-k)//2+1)]
+    rows = [[p.get(m, K.zero) for p in columns] for m in monoms]
+    mat = DomainMatrix(rows, (len(rows), len(columns)), K)
+    space = mat.nullspace().rep.to_list()
+    if not 1 <= len(space) <= 2:
+        return
+
+    # A nonzero PSD multiplier has strictly positive trace.
+    if space[0][0] + space[0][1] == K.zero:
+        space.reverse()
+    norm = space[0][0] + space[0][1]
+    if not norm:
+        return
+    base = [v/norm for v in space[0]]
+    # Parameterize by an actual entry, independent of nullspace scaling.
+    direction = [K.zero]*len(base)
+    if len(space) == 2:
+        scale = space[1][0] + space[1][1]
+        direction = [v-scale*u for u, v in zip(base, space[1])]
+        j = next(i for i, v in enumerate(direction) if v)
+        direction = [v/direction[j] for v in direction]
+        base = [u-base[j]*v for u, v in zip(base, direction)]
+    t = coeff.from_list([1, 0], (coeff.gens[0],)).rep
+    values = iter(t*v + u for u, v in zip(base, direction))
+    x, y, z = next(values), next(values), next(values)
+    grams = []
+    boundaries = [x, y, 4*x*y-z**2]
+    for _, basis in blocks:
+        n = len(basis)
+        gram = [[None]*n for _ in range(n)]
+        for i in range(n):
+            for j in range(i+1):
+                gram[i][j] = gram[j][i] = next(values)
+        grams.append(gram)
+        if n:
+            # A real symmetric Q is PSD iff det(s*I+Q) has nonnegative
+            # coefficients. Include isolated feasible roots in the search.
+            matrix = DomainMatrix(gram, (n, n), K[t.ring.symbols])
+            boundaries.extend((-matrix).charpoly()[1:])
+
+    points = _simple_parameters(coeff, boundaries) if len(space) == 2 else (K.zero,)
+    for point in points:
+        if all(coeff.wrap(p.evaluate(0, point)) >= 0 for p in boundaries):
+            evaluated = [[[p.evaluate(0, point) for p in row]
+                            for row in gram] for gram in grams]
+            yield [p.evaluate(0, point) for p in (x, y, z)], evaluated
+
+
+def _structsos_octic_symmetric_hexagon_lift(coeff: 'Coeff'):
+    """
+    Require `f(1,1,1) = 0`.
+
+    Lift a centered symmetric octic with a zero at (1,0,0) by four degrees.
+    With `p=sum(a)`, `W=p^2-3*sum(ab)`, `V=prod(3*a-p)/2` and `D=prod((a-b)^2)`,
+    seek a certificate
+    ```
+        (x*W^2 + y*p^2*W + z*p*V)*f = sum(S_i^2) + D*sum(T_i^2)
+    ```
+    with nonnegative weights, symmetric sextics S_i and symmetric cubics T_i.
+    Use the axis zeros to reduce both bases before matching coefficients.
+    Only solve systems with at most one free parameter after normalization.
+
+    Examples
+    --------
+    :: ineqs = []
+
+    => s((a(b+c)(2a+b+c))2(a-b)(a-c))
+
+    => 4s(bc(a+b)(a+c)(a-b)(a-c)(3a+b)(3a+c))+9s(a)2p(a-b)2
+
+    => s(bc(a-b)(a-c)(a(b+c)-(b-c)2)2)
+
+    => (s(ab)(s(a)2-4s(ab))-s(a)p(a))2+48p(a)2(s(a)2-4s(ab))
+
+    => (s(ab)(s(a)2-4s(ab))-3s(a)p(a))2+108p(a)2(s(a)2-4s(ab))
+
+    => 2s(c2(a-b)2(ab+sqrt(2)(a+b-c)2)2)+(4sqrt(2)+1)(s(a)2-4s(ab))p(a-b)2
+    """
+    a, b, c = coeff.ring.gens
+    p = a+b+c
+    W = p**2 - 3*(a*b+b*c+c*a)
+    V = (3*a-p)*(3*b-p)*(3*c-p)/2
+    D = ((a-b)*(b-c)*(c-a))**2
+    sextics, cubics = _octic_lift_bases(
+        coeff, [p**4*W, p**3*V, p**2*W**2, p*W*V, W**3, V**2], [p**3, p*W, V])
+    if not sextics or len(sextics) > 3:
+        return
+    multipliers = [W**2, p**2*W, p*V]
+    blocks = [(coeff.ring.one, sextics), (D, cubics)]
+    a, b, c = coeff.gens
+    p = a + b + c
+
+    def squares(basis, gram):
+        if not basis:
+            return Integer(0)
+
+        def square(row):
+            values = row._rep.rep.to_list()[0]
+            poly = sum(g.mul_ground(v) for g, v in zip(basis, values))
+            # Keep the lexicographically largest monomial of each orbit.
+            terms = {(i,j,k): v/3 if i == j == k else v for (i,j,k), v in poly.items()
+                     if (i,j,k) == max((i,j,k), (j,k,i), (k,i,j))}
+            return coeff.cyclic_sum(coeff.from_dict(terms).as_poly().as_expr().together())**2
+
+        return congruence_solve(coeff.as_matrix(gram, (len(basis), len(basis))), square)
+
+    for (x, y, z), grams in _octic_lift_pencil(coeff, multipliers, blocks):
+        # 2*M = sum_cyc (b-c)^2 * (x*(p-3a)^2 + z*p*(p-3a) + y*p^2).
+        mul = quadratic_weighting(coeff, x, z, y, [p-3*a, p])
+        if mul is None:
+            continue
+        sym = squares(sextics, grams[0])
+        alt = squares(cubics, grams[1])
+        if sym is not None and alt is not None:
+            return 2*(sym + coeff.cyclic_product((a-b)**2)*alt) \
+                / coeff.cyclic_sum((b-c)**2 * mul.together())
 
 
 @structsos_handle_uncentered

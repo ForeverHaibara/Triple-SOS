@@ -225,7 +225,7 @@ def quadratic_weighting(coeff: Coeff, c1, c2, c3,
     mapping: Union[List[Expr], Callable] = None,
 ) -> Optional[Expr]:
     """
-    Give solution to c1*a^2 + c2*a*b + c3*b^2 >= 0 where a,b in R.
+    Give solution to `c1*a^2 + c2*a*b + c3*b^2 >= 0` where `a,b in R`.
 
     Parameters
     ----------
