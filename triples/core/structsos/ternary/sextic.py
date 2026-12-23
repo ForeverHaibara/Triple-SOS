@@ -23,6 +23,34 @@ if TYPE_CHECKING:
     from ....utils.expressions import Coeff
 
 
+def _eval_lower_triangular(form, *points):
+    """Evaluate and symmetrize a lower-triangular polynomial matrix."""
+    form = [row[:] for row in form]
+    for i in range(len(form)):
+        for j in range(i + 1):
+            if points:
+                form[i][j] = form[i][j](*points)
+            form[j][i] = form[i][j]
+    return form
+
+
+def _lower_triangular_det(form, *points, size=3):
+    """Return a leading principal determinant of a lower-triangular form."""
+    matrix = _eval_lower_triangular(
+        [row[:size] for row in form[:size]], *points)
+    if size == 3:
+        return matrix[0][0] * matrix[1][1] * matrix[2][2] \
+            + 2 * matrix[1][0] * matrix[2][1] * matrix[2][0] \
+            - matrix[0][0] * matrix[2][1]**2 \
+            - matrix[2][2] * matrix[1][0]**2 \
+            - matrix[1][1] * matrix[2][0]**2
+    if size == 2:
+        return matrix[0][0] * matrix[1][1] - matrix[1][0]**2
+    if size == 1:
+        return matrix[0][0]
+    return None
+
+
 def structsos_sextic(coeff, real = True):
     if coeff((5,1,0)) == coeff((1,5,0)) and coeff((4,2,0)) == coeff((2,4,0)) and coeff((3,2,1)) == coeff((3,1,2)):
         return structsos_sextic_symmetric_ultimate(coeff, real = real)
@@ -865,36 +893,6 @@ def _sextic_full_quad_form_solution(coeff, quad_form):
     return sum_y_exprs(weights, squares)
 
 
-def _evaluate_lower_triangular_form(form, x0, y0):
-    """Evaluate and symmetrize a lower-triangular polynomial matrix."""
-    evaluated = [row[:] for row in form]
-    if not (x0 is None and y0 is None):
-        for i in range(len(evaluated)):
-            for j in range(i + 1):
-                evaluated[i][j] = evaluated[i][j](x0, y0)
-    for i in range(len(evaluated)):
-        for j in range(i, len(evaluated)):
-            evaluated[i][j] = evaluated[j][i]
-    return evaluated
-
-
-def _lower_triangular_form_det(form, x0, y0, size=3):
-    """Return a leading principal determinant of a lower-triangular form."""
-    matrix = _evaluate_lower_triangular_form(
-        [row[:size] for row in form[:size]], x0, y0)
-    if size == 3:
-        return matrix[0][0] * matrix[1][1] * matrix[2][2] \
-            + 2 * matrix[1][0] * matrix[2][1] * matrix[2][0] \
-            - matrix[0][0] * matrix[2][1]**2 \
-            - matrix[2][2] * matrix[1][0]**2 \
-            - matrix[1][1] * matrix[2][0]**2
-    if size == 2:
-        return matrix[0][0] * matrix[1][1] - matrix[1][0]**2
-    if size == 1:
-        return matrix[0][0]
-    return None
-
-
 def _structsos_sextic_full_sdp(coeff: 'Coeff'):
     """
     Heuristically solve full sextics with the method of unknown coefficients.
@@ -1009,7 +1007,7 @@ def _structsos_sextic_full_sdp(coeff: 'Coeff'):
     # optimize the determinant of the quad_form by taking partial derivatives
     success = False
     for n_ in (3,):
-        det = _lower_triangular_form_det(quad_form, None, None, n_)
+        det = _lower_triangular_det(quad_form, size=n_)
         # XXX: when domain is not ZZ or QQ, det is wrapped and does not support dict(det)
         det = Poly(dict(det), a, b, domain=ring.domain)
         res = det.diff(0).resultant(det.diff(1))
@@ -1017,8 +1015,8 @@ def _structsos_sextic_full_sdp(coeff: 'Coeff'):
             det2 = det.eval(b, y_).as_poly(a)
             for x_ in nroots(det2.diff(a), method='factor', real=True):
                 # PolyElement supports auto convertsion from floats for __call__
-                if det2(x_) >= 0 and _lower_triangular_form_det(quad_form, x_, y_, 1) >= 0 and \
-                        _lower_triangular_form_det(quad_form, x_, y_, 2) >= 0:
+                if det2(x_) >= 0 and _lower_triangular_det(quad_form, x_, y_, size=1) >= 0 and \
+                        _lower_triangular_det(quad_form, x_, y_, size=2) >= 0:
                     # print((x_, y_))
                     success = True
                     break
@@ -1038,14 +1036,14 @@ def _structsos_sextic_full_sdp(coeff: 'Coeff'):
             rationalize_bound(x_, direction = 0, compulsory = True),
             rationalize_bound(y_, direction = 0, compulsory = True),
         ):
-            if all(_lower_triangular_form_det(quad_form, x__, y__, i) >= 0 for i in range(1,4)):
+            if all(_lower_triangular_det(quad_form, x__, y__, size=i) >= 0 for i in range(1,4)):
                 x_, y_ = x__, y__
                 break
         else:
             return None
 
     u_, v_, z_ = u(x_, y_), v(x_, y_), z(x_, y_)
-    quad_form = Matrix(_evaluate_lower_triangular_form(quad_form, x_, y_)) / z_
+    quad_form = coeff.as_matrix(_eval_lower_triangular(quad_form, x_, y_), (3,3)) / z_
     quad_form_sol = _sextic_full_quad_form_solution(coeff, quad_form)
     if quad_form_sol is None:
         return None
