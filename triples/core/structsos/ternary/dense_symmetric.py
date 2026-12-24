@@ -1,13 +1,12 @@
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
 
-from sympy import QQ, ZZ, Add, FiniteField, Poly, prod, sqrt
+from sympy import Add, Poly, prod
 from sympy.combinatorics.named_groups import CyclicGroup
-from sympy.external.gmpy import sqrt as isqrt
-from sympy.ntheory import factorint, nextprime, sqrt_mod
-from sympy.polys.polyclasses import ANP, DMP
-from sympy.polys.polyerrors import CoercionFailed
-from sympy.utilities import subsets
 
+from .decic_symmetric import _structsos_decic_symmetric
+from .low_rank_symmetric import (
+    SymmetricChart, eisenstein_norm, _structsos_low_rank_symmetric
+)
 from .utils import structsos_handle_uncentered
 from ..bivariate import pair_coordinates
 from ..univariate import prove_univariate
@@ -15,10 +14,11 @@ from ..utils import structsos_reorder_symmetry
 from ....utils.monomials import (
     poly_reduce_by_symmetry, verify_symmetry, arraylize_sp, invarraylize
 )
-from ....utils.polytools import FLINT_VERSION, dmp_gf_factor, poly_sqrt
+from ....utils.polytools import poly_sqrt
 
 if TYPE_CHECKING:
     from sympy import Expr
+    from sympy.polys.rings import PolyElement
 
     from ....utils.expressions import Coeff
 
@@ -108,7 +108,7 @@ def _cyc_sum_poly(poly: "Poly") -> "Poly":
     return invarraylize(rep, poly.gens, degree=poly.total_degree(), cyc=True)
 
 
-def structsos_dense_symmetric(coeff, real=1):
+def structsos_dense_symmetric(coeff: 'Coeff', real=1):
     """
     Solve dense 3-var symmetric inequalities.
     Triggered only when the degree is at least 8 and the polynomial is symmetric.
@@ -118,22 +118,31 @@ def structsos_dense_symmetric(coeff, real=1):
     return _structsos_dense_symmetric(coeff, real)
 
 
-def _structsos_dense_symmetric(coeff, real=1):
+def _structsos_dense_symmetric(coeff: 'Coeff', real=1):
     """
     Solve dense 3-var symmetric inequalities. This function
     does not check the symmetry of the input polynomial, so it
     should only be called when the symmetry is guaranteed.
     """
     d = coeff.total_degree()
-    methods = [_structsos_trivial_additive]
+    solution = _structsos_trivial_additive(coeff, real=real)
+    if solution is not None:
+        return solution
     if d < 8:
         from .solver import _structural_sos_3vars_cyclic
-        methods.append(_structural_sos_3vars_cyclic)
-    else:
-        methods.append(structsos_liftfree_vr)
-        methods.append(_structsos_lifted_vr)
+        return _structural_sos_3vars_cyclic(coeff, real=real)
 
-    for method in methods:
+    if d in (8, 10, 12, 14):
+        chart = SymmetricChart(coeff)
+        if d == 10:
+            solution = _structsos_decic_symmetric(chart)
+            if solution is not None:
+                return solution
+        solution = _structsos_low_rank_symmetric(chart)
+        if solution is not None:
+            return solution
+
+    for method in (structsos_liftfree_vr, _structsos_lifted_vr):
         solution = method(coeff, real=real)
         if solution is not None:
             return solution
@@ -206,10 +215,7 @@ def _structsos_lifted_vr(coeff: 'Coeff', real=1):
     if d % 2 == 0:
         factors = div[0].factor_list()[1]
         if all(m % 2 == 0 for _, m in factors):
-            # XXX: currently modp factorization is slow
-            # unless flint is installed
-            sol = _structsos_complex_factorizable(coeff,
-                    modp=(FLINT_VERSION >= (0, 7, 0)))
+            sol = _structsos_complex_factorizable(coeff)
             if sol is not None:
                 return sol
 
@@ -493,42 +499,10 @@ def _structsos_liftfree_vr_ord4(coeff: 'Coeff', div2=None, real=1):
         return CyclicSum(lifted_sym * (a-b)**2*(a-c)**2) + CyclicProduct((a-b)**2) * sol_diff
 
 
-def _conjugate_factor(poly: Poly, conj):
-    const, factors = poly.factor_list()
-    if const < 0:
-        return None
-
-    even_factors = [(f, m//2) for f, m in factors if m % 2 == 0]
-    odd_factors = {f: m for f, m in factors if m % 2 == 1}
-    if len(odd_factors) % 2 == 1:
-        # odd factors must be pairwise conjugate
-        return None
-
-    def conj_poly(x):
-        rep = {m: conj(v) for m, v in x.rep.to_dict().items()}
-        return Poly.from_dict(rep, *x.gens, domain=x.domain)
-
-    for f, mul in odd_factors.items():
-        if mul == 0:
-            # already processed
-            continue
-        conj_f = conj_poly(f)
-        mul2 = odd_factors.get(conj_f, -1)
-        if mul2 != mul:
-            # not conjugate in pairs
-            return None
-        if f == conj_f:
-            # the factor is real but has odd degree
-            return None
-        even_factors.append((f, mul))
-        odd_factors[f] = 0
-        odd_factors[conj_f] = 0
-    return const, even_factors
-
-def _structsos_complex_factorizable(coeff: 'Coeff', test=True, modp=True):
+def _structsos_complex_factorizable(coeff: 'Coeff', test=True, modp=None):
     """
-    Solve a cyclic ternary polynomial inequality if it is
-    factorizable over Q[sqrt(-3)].
+    Look for an Eisenstein norm over the input field. Prefer modular
+    factorization over QQ with FLINT, then try Fourier coordinates.
 
     Examples
     --------
@@ -540,242 +514,46 @@ def _structsos_complex_factorizable(coeff: 'Coeff', test=True, modp=True):
 
     => (s(a4(a-3/2(b+c))2(a-b)(a-c))+1/64p(a-b)2s(83a2-59ab))s(a2-ab)
     """
-    if not coeff.domain.is_Exact: # RR or CC
-        return None
-    d = coeff.total_degree()
-    if d % 2 != 0:
-        return None
-
-    poly0 = coeff.as_poly().eval((1,))
     if test:
-        # test whether the poly > 0 for real numbers
-        for point in ((0, -1), (-2, -3)):
-            if poly0(*point) < 0:
-                return None
-
-    if modp and (coeff.domain.is_QQ or coeff.domain.is_ZZ):
-        return _structsos_complex_factorizable_fp(coeff)
-
-    dom0 = coeff.domain
-    dom = dom0.unify(QQ.algebraic_field(sqrt(-3)))
-
-    # dehomogenize to factor faster
-    poly = poly0.set_domain(dom)
-
-    # map from ANP to its conjugate
-    if dom0.is_QQ or dom0.is_ZZ:
-        def conj(x):
-            return ANP([-x.rep[0], x.rep[1]], x.mod, x.dom) if len(x.rep) == 2 else x
-    elif dom0.is_Algebraic:
-        z = ANP([1, 0], dom.mod.to_list(), QQ)
-        try:
-            conj_z = dom.convert(dom.to_sympy(z).conjugate())
-        except CoercionFailed:
+        poly = coeff.as_poly().eval((1,))
+        if any(poly(*point) < 0 for point in ((0, -1), (-2, -3))):
             return None
-        def conj(x):
-            s = dom.zero
-            for ci in x.rep:
-                s = conj_z * s + ci
-            return s
-    else:
+
+    result = eisenstein_norm(coeff.rep, modp=modp)
+    if result is None:
+        return None
+    A, B, weight = result
+    if not (coeff.wrap(weight) > 0):
         return None
 
-    def conj_poly(x):
-        rep = {m: conj(v) for m, v in x.rep.to_dict().items()}
-        return Poly.from_dict(rep, *x.gens, domain=x.domain)
+    if not coeff.is_cyclic():
+        return coeff.to_sympy(weight)*(A.as_expr()**2 + 3*B.as_expr()**2)
 
-    if test:
-        # test if the projection is factorizable, so that
-        # we do not waste time on non-factorizable cases
-        for point in (0, 7, -5):
-            if _conjugate_factor(poly.eval((point,)), conj) is None:
-                return None
+    # A standard pair can be printed as a single cyclic square. Project
+    # onto the part alternating in a,b and check the scale in the ring.
+    a, b, c = coeff.ring.gens
+    for f in (A, B):
+        diff = f - f.compose([(a, b), (b, a)])
+        if not diff:
+            continue
+        sq = diff**2
+        total = sq + sq.compose([(a, b), (b, c), (c, a)]) + sq.compose([(a, c), (b, a), (c, b)])
+        if not total:
+            continue
+        k = coeff.rep.LC / total.LC
+        if total.mul_ground(k) == coeff.rep:
+            scale, h = diff.exquo(a-b).primitive()
+            return coeff.to_sympy(k*scale**2)*coeff.cyclic_sum((a-b).as_expr()**2*h.as_expr()**2)
 
-    factors = _conjugate_factor(poly, conj)
-    if factors is None:
-        return None
-    const, even_factors = factors
-
-    half = poly.one
-    for f, mul in even_factors:
-        half *= f**mul
-    conj_half = conj_poly(half)
-
-    a = coeff.gens[0]
-    real = (half + conj_half).mul_ground(dom.one/2).homogenize(a)
-    imag = (half - conj_half).mul_ground(dom.convert(1/(2*sqrt(-3)))).homogenize(a)
-
-    return _complex_factorizable_from_AB(coeff, real, imag, const)
-
-def _complex_factorizable_from_AB(coeff: 'Coeff', A: Poly, B: Poly, const, k=3):
-    """
-    Returns `coeff.as_poly() == const*A**2 + 3*const*B**2` in
-    a graceful form.
-    """
-    is_cyclic = coeff.is_cyclic()
-    CyclicSum = coeff.cyclic_sum
-    def sym_sq(p):
+    def square(f: 'PolyElement'):
+        p = coeff.from_rep(f).as_poly()
         if verify_symmetry(p, CyclicGroup(3)):
-            return CyclicSum(poly_reduce_by_symmetry(p, CyclicGroup(3)).as_expr())**2
-        if is_cyclic:
-            return CyclicSum(p.as_expr()**2)/3
-        return p.as_expr()**2
-    sqa = sym_sq(A)
-    sqb = sym_sq(B)
+            if len(f) <= 1:
+                return f.as_expr()**2
+            return coeff.cyclic_sum(poly_reduce_by_symmetry(p, CyclicGroup(3)).as_expr())**2
+        return coeff.cyclic_sum(p.as_expr()**2)/3
 
-    return const*sqa + k*const*sqb
-
-
-def _structsos_complex_factorizable_fp(coeff: 'Coeff'):
-    """
-    Solve a homogeneous inequality F(a,b,c) = const*(A^2 + 3*B^2) >= 0
-    where const in QQ and (F, A, B) in QQ[a,b,c] by computing on
-    the Fp field. This is faster than computing on Q[sqrt(-3)].
-    """
-    poly = coeff.as_poly()
-    if not (poly.domain.is_QQ or poly.domain.is_ZZ):
-        return None
-    poly = poly.eval((1,))
-    const, factors = poly.factor_list()
-    if const < 0:
-        return None
-
-    const = poly.domain.to_sympy(const)
-
-    A, B = poly.one, poly.zero
-    for factor, m in factors:
-        if m > 0:
-            fpow = factor**(m//2)
-            A, B = A * fpow, B * fpow
-        if m % 2 == 0:
-            continue
-        f = factor.set_domain(ZZ)
-
-        # make the leading term a square
-        lcfactors = factorint(int(f.LC()))
-        mul = int(prod([f for f, m in lcfactors.items() if m % 2 == 1]))
-        if mul != 1:
-            f = f.mul_ground(mul)
-            const = const / mul
-
-        result = _sqf_complex_factorizable_fp(f)
-        if result is None:
-            return None
-        A1, B1 = result
-        # Multiply (A + sqrt(-3) B) by (A1 + sqrt(-3) B1).
-        A, B = A*A1 - 3*B*B1, A*B1 + B*A1
-    a = coeff.gens[0]
-    A, B = A.homogenize(a), B.homogenize(a)
-    # return const*A.as_expr()**2 + 3*const*B.as_expr()**2
-    return _complex_factorizable_from_AB(coeff, A, B, const)
-
-
-def _sqf_complex_factorizable_fp(poly: Poly, p: Optional[int]=None):
-    """
-    Express `poly = A**2 + 3*B**2` assuming poly is on ZZ and square-free.
-
-    Note
-    -----
-    * The poly should have domain ZZ.
-    * The leading coefficient should be a square.
-
-    Examples
-    --------
-    >>> from sympy.abc import a, b, c
-
-    Examples
-    --------
-    >>> from sympy.abc import a, b
-    >>> c = 1
-    >>> p1 = (a**2+b**2+c**2)**2 - 3*(a**3*b + b**3*c + c**3*a)
-    >>> p1 = p1.as_poly(a, b)
-    >>> A, B = _sqf_complex_factorizable_fp(p1)
-    >>> (A**2 + 3*B**2 - p1).is_zero
-    True
-    """
-    if poly.is_zero:
-        return poly, poly
-    if not poly.domain.is_ZZ:
-        return None
-    def is_square(x):
-        return isqrt(x)**2 == x
-    if not is_square(poly.rep.LC()):
-        return None
-    d = poly.total_degree()
-    if d % 2 != 0:
-        return None
-
-    u = len(poly.gens) - 1
-
-    if p is None:
-        # mignotte bound is too large (even for ZZ)
-        # from sympy.polys.factortools import dmp_zz_mignotte_bound
-        # bound = dmp_zz_mignotte_bound(f, u, ZZ)
-
-        # we just use a heuristic bound
-        bound = poly.max_norm() * 5 + 10
-
-        p = 2*bound
-        while p % 6 != 1:
-            p = nextprime(p)
-    w = sqrt_mod(-3, p)
-    if w is None:
-        return None
-    K = FiniteField(p)
-    invw = 1/K(w)
-
-    poly_K = poly.set_domain(K)
-    const, factors = dmp_gf_factor(poly_K.rep.to_list(), u, K)
-    if len(factors) % 2 == 1:
-        return None
-    sqrt_const = sqrt_mod(int(const), p)
-    if sqrt_const is None:
-        return None
-
-    factors = [(Poly.new(DMP(factor, K, u), *poly.gens), m) for factor, m in factors]
-    degrees = [f.total_degree()*m for f, m in factors]
-
-    def reconstruct(s):
-        p1 = poly_K.one
-        for i in s:
-            f, m = factors[i]
-            p1 *= f**m
-        return p1
-    def to_zz(p1):
-        half_p = p//2
-        p1 = p1.set_domain(ZZ)
-        dt = {k: v if v <= half_p else v - p
-              for k, v in p1.rep.to_dict().items()}
-        return Poly.from_dict(dt, *poly.gens, domain=ZZ)
-
-    point = [2]
-    while len(point) <= u: # len(point) < len(poly.gens)
-        point.append(nextprime(point[-1]))
-    points = [point]
-
-    inds = list(range(len(factors)))
-    for s in subsets(inds, len(factors)//2):
-        ns = tuple([i for i in range(len(factors)) if i not in s])
-        if s > ns:
-            continue
-        ds = sum(degrees[i] for i in s)
-        if ds * 2 != d:
-            continue
-
-        A = reconstruct(s).mul_ground(sqrt_const)
-        B = reconstruct(ns).mul_ground(sqrt_const)
-        A, B = to_zz((A + B)), to_zz((A - B).mul_ground(invw))
-
-        if any(A(*point)**2 + B(*point)**2*3 != 4*poly(*point)
-               for point in points):
-            # quick check before expensive check
-            continue
-
-        if (A**2 + B**2*3 - 4*poly).is_zero:
-            half = QQ.one/2
-            return A.set_domain(QQ).mul_ground(half),\
-                B.set_domain(QQ).mul_ground(half)
-    return None
+    return coeff.to_sympy(weight)*(square(A) + 3*square(B))
 
 #####################################################################
 #
