@@ -129,7 +129,7 @@ def _restructure_quartic_polynomial(poly: 'Poly'):
 
 def _structsos_sextic_hexagon_symmetric_sdp(coeff: 'Coeff'):
     """
-    Solve symmetric hexagons on real numbers without raising the degree.
+    Solve symmetric hexagons on real numbers without lifting the degree.
     The idea is to subtract some CyclicSum(f(a,b,c)**2) so that the remainder
     term is a quadratic combination of s(a^2b-abc), s(a^2c-abc), (abc).
 
@@ -234,7 +234,7 @@ def _structsos_sextic_hexagon_symmetric_sdp(coeff: 'Coeff'):
             # when l22 == 0, there is no degree of freedom
             u = 6*w2/denom
 
-        if l22 > 0 and not _is_valid(u):
+        if l22 > 0 and (u is None or not _is_valid(u)):
             eq_u = coeff.from_list(
                 [-2*c321 + 10*c420 + 3*w1 - 9*w2, -9*c321 + 36*c420 + 9*w1 - 45*w2, -9*c321 + 36*c420 + 9*w1 - 81*w2, -54*w2],
                 (a,)

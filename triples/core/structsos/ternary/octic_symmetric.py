@@ -375,6 +375,8 @@ def _structsos_octic_symmetric_hexagon(coeff: 'Coeff'):
             # Case 2.
             # use xs((a-b)2((a2b+a2c+ab2-ac2+b2c-bc2)+y(ac2+bc2-2abc))2)+p(a-b)2s(za2+wab)
             # this enables nontrivial equality cases on the symmetric axis
+            if 2*c1 + c3 == 0 and c2 + c4 != 0:
+                return None
             x_ = (2*c1 + c3)/8
             y_ = -2*(2*c1 + c2 + c3 + c4)/(2*c1 + c3) if 2*c1 + c3 != 0 else Integer(0)
             z_ = (2*c1 - c3)/4
