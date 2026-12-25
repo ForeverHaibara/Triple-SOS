@@ -5,10 +5,6 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 from sympy import Add, Expr, Integer, Mul, Poly
 from sympy.combinatorics import CyclicGroup
 
-from .cubic import structsos_cubic
-from .dense_symmetric import structsos_dense_symmetric
-from .quadratic import structsos_quadratic
-from .quartic import structsos_quartic
 from ..univariate import prove_univariate
 from ..utils import DomainExpr
 from ....utils.expressions import CyclicSum
@@ -18,42 +14,24 @@ if TYPE_CHECKING:
 
     from ....utils.expressions import Coeff
 
-def structsos_sparse(coeff, real=1):
+def structsos_sparse(coeff: 'Coeff', real=1):
     """
     Solver to very sparse inequalities like AM-GM.
 
-    The function does not use `recursion` for minimal dependency.
-
-    This method does not present solution for a,b,c in R in prior, but in R+.
-    Inequalities of degree 2 and 4 are skipped because they might be
-    handled in R.
+    Low degrees use the same degree-specific solvers as the cyclic entry.
     """
-    a, b, c = coeff.gens
-    CyclicSum = coeff.cyclic_sum
-
     if len(coeff) > 6:
         return None
 
     degree = coeff.total_degree()
-    if degree < 5:
-        if degree == 0:
-            v = coeff((0,0,0))
-            return v if v >= 0 else None
-        elif degree == 1:
-            v = coeff((1,0,0))
-            return v * CyclicSum(a) if v >= 0 else None
-        elif degree == 2:
-            return structsos_quadratic(coeff)
-        elif degree == 3:
-            return structsos_cubic(coeff)
-        elif degree == 4:
-            # quartic should be handled by _structsos_quartic
-            # because it presents proof for real numbers
-            return structsos_quartic(coeff, real=real)
+    if degree == 0:
+        v = coeff((0,0,0))
+        return v if v >= 0 else None
+    if degree <= 4:
+        from .solver import SOLVERS
+        return SOLVERS[degree](coeff, real=real)
 
-    if len(coeff) <= 6:
-        return _structsos_sparse_amgm(coeff)
-
+    return _structsos_sparse_amgm(coeff)
 
 
 #####################################################################
@@ -682,13 +660,8 @@ def structsos_heuristic(coeff: 'Coeff', real=True):
     s(c8(a-b)2(a4-3a3b+2a2b2+3b4))
     """
     degree = coeff.total_degree()
-    # assert degree > 6, "Degree must be greater than 6 in heuristic method."
     if degree <= 6:
         return None
-    if True:
-        solution = structsos_dense_symmetric(coeff, real = real)
-        if solution is not None:
-            return solution
 
     from .solver import _structural_sos_3vars_cyclic
     recursion = _structural_sos_3vars_cyclic

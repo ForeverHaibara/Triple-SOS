@@ -255,9 +255,12 @@ def _split_lines(coeff: 'Coeff', a: 'PolyElement', b: 'PolyElement', c: 'PolyEle
                     yield (i, j), lam, (n, k)
 
 
+LOW_RANK_DEGREES = (8, 10, 12, 14)
+
+
 def structsos_low_rank_symmetric(coeff: 'Coeff'):
     """Try a standard and an alternating square on a symmetric ternary form."""
-    if coeff.total_degree() not in (8, 10, 12, 14) or not coeff.is_symmetric():
+    if coeff.total_degree() not in LOW_RANK_DEGREES or not coeff.is_symmetric():
         return None
     return _structsos_low_rank_symmetric(SymmetricChart(coeff))
 

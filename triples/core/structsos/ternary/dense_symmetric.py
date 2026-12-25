@@ -3,10 +3,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
 from sympy import Add, Poly, prod
 from sympy.combinatorics.named_groups import CyclicGroup
 
-from .decic_symmetric import _structsos_decic_symmetric
-from .low_rank_symmetric import (
-    SymmetricChart, eisenstein_norm, _structsos_low_rank_symmetric
-)
+from .low_rank_symmetric import eisenstein_norm
 from .utils import structsos_handle_uncentered
 from ..bivariate import pair_coordinates
 from ..univariate import prove_univariate
@@ -102,75 +99,23 @@ def _homogenize_sym_proof(coeff: 'Coeff', sym_proof, d: int) -> 'Expr':
         exprs.append(part_expr)
     return Add(*exprs)
 
+
 def _cyc_sum_poly(poly: "Poly") -> "Poly":
     """Compute the cyclic sum of a polynomial efficiently."""
     rep = arraylize_sp(poly, expand_cyc=True, cyc=True)
     return invarraylize(rep, poly.gens, degree=poly.total_degree(), cyc=True)
 
 
-def structsos_dense_symmetric(coeff: 'Coeff', real=1):
-    """
-    Solve dense 3-var symmetric inequalities.
-    Triggered only when the degree is at least 8 and the polynomial is symmetric.
-    """
-    if coeff.total_degree() < 8 or not coeff.is_symmetric():
-        return None
-    return _structsos_dense_symmetric(coeff, real)
-
-
-def _structsos_dense_symmetric(coeff: 'Coeff', real=1):
-    """
-    Solve dense 3-var symmetric inequalities. This function
-    does not check the symmetry of the input polynomial, so it
-    should only be called when the symmetry is guaranteed.
-    """
-    d = coeff.total_degree()
-    solution = _structsos_trivial_additive(coeff, real=real)
-    if solution is not None:
-        return solution
-    if d < 8:
-        from .solver import _structural_sos_3vars_cyclic
-        return _structural_sos_3vars_cyclic(coeff, real=real)
-
-    if d in (8, 10, 12, 14):
-        chart = SymmetricChart(coeff)
-        if d == 10:
-            solution = _structsos_decic_symmetric(chart)
-            if solution is not None:
-                return solution
-        solution = _structsos_low_rank_symmetric(chart)
-        if solution is not None:
-            return solution
-
-    for method in (structsos_liftfree_vr, _structsos_lifted_vr):
-        solution = method(coeff, real=real)
-        if solution is not None:
-            return solution
-
-
-def _structsos_trivial_additive(coeff: 'Coeff', real=1):
+def structsos_trivial_additive(coeff: 'Coeff', real=1):
     """
     Solve trivial cyclic inequalities with nonnegative coefficients.
     """
     if any(_ < 0 for _ in map(coeff.wrap, coeff.values())):
         return None
-    a, b, c = coeff.gens
-    CyclicSum = coeff.cyclic_sum
 
-    exprs = []
-    to_sympy = coeff.domain.to_sympy
-    for (i,j,k), v in coeff.items():
-        if (i > j and i > k) or (i == j and i > k):
-            exprs.append(to_sympy(v) * a**i * b**j * c**k)
+    q = poly_reduce_by_symmetry(coeff.as_poly(), CyclicGroup(3))
 
-    d = coeff.total_degree()
-    if d % 3 == 0:
-        d = d // 3
-        v = coeff((d,d,d))
-        if v != 0:
-            exprs.append(v/3 * a**d * b**d * c**d)
-
-    return CyclicSum(Add(*exprs))
+    return coeff.cyclic_sum(q.as_expr())
 
 
 @structsos_handle_uncentered
@@ -233,6 +178,8 @@ def _structsos_lifted_vr(coeff: 'Coeff', real=1):
     if solution is not None:
         return solution
 
+    from .solver import _structural_sos_3vars_cyclic
+
     def compute_diff(coeff: 'Coeff', sym2, mul, tail) -> 'Coeff':
         poly = coeff.as_poly() * mul.as_poly(a, b, c, domain=coeff.domain)
         diff = poly - CyclicSum(sym2 * tail).as_poly(a, b, c, domain=coeff.domain)
@@ -246,7 +193,7 @@ def _structsos_lifted_vr(coeff: 'Coeff', real=1):
     for mul, tail in multipliers:
         diff = compute_diff(coeff, lifted_sym, mul, tail)
         # print(diff.as_poly((a,b,c)).as_expr())
-        sol_diff = _structsos_dense_symmetric(diff)
+        sol_diff = _structural_sos_3vars_cyclic(diff, real=real)
         if sol_diff is not None:
             return Add(
                 CyclicSum(lifted_sym * tail),
@@ -299,7 +246,8 @@ def _structsos_lifted_vr_sqr_axis(coeff: 'Coeff', real=1):
         # should not happen
         return None
 
-    solution = _structsos_dense_symmetric(coeff.from_poly(quo))
+    from .solver import _structural_sos_3vars_cyclic
+    solution = _structural_sos_3vars_cyclic(coeff.from_poly(quo), real=real)
     if solution is not None:
         return Add(
             2*lc * CyclicSum(lifted.as_expr().together()*(a-b)*(a-c))**2,
@@ -322,7 +270,7 @@ def _structsos_lifted_vr_sqr_axis(coeff: 'Coeff', real=1):
 
     #             quo, rem = (poly * multiplier - subtractor.mul_ground(2*lc)).div(disc)
     #             if rem.is_zero:
-    #                 solution = _structsos_dense_symmetric(coeff.from_poly(quo))
+    #                 solution = _structural_sos_3vars_cyclic(coeff.from_poly(quo), real=real)
     #                 if solution is not None:
     #                     return Add(
     #                         2*lc * (
@@ -340,7 +288,7 @@ def _structsos_lifted_vr_sqr_axis(coeff: 'Coeff', real=1):
     if not rem.is_zero:
         # should not happen
         return None
-    solution = _structsos_dense_symmetric(coeff.from_poly(quo))
+    solution = _structural_sos_3vars_cyclic(coeff.from_poly(quo), real=real)
     if solution is not None:
         return Add(
             2*lc * CyclicSum(lifted.as_expr().together()*(a-b)*(a-c))**2,
@@ -359,8 +307,8 @@ def _structsos_lifted_vr_sqr_axis(coeff: 'Coeff', real=1):
     #     if em1 == em2 and ec1 != ec2:
     #         const = -ec2/(ec1 - ec2)
     #         if 0 <= const <= 1:
-    #             solution = _structsos_dense_symmetric(
-    #                 coeff.from_poly(quo.mul_ground(const) + quo2.mul_ground(1-const)))
+    #             solution = _structural_sos_3vars_cyclic(
+    #                 coeff.from_poly(quo.mul_ground(const) + quo2.mul_ground(1-const)), real=real)
     #             if solution is not None:
     #                 return Add(
     #                     2*lc*const * CyclicSum(lifted.as_expr().together()*(a-b)*(a-c))**2,
@@ -494,7 +442,8 @@ def _structsos_liftfree_vr_ord4(coeff: 'Coeff', div2=None, real=1):
     poly = coeff.as_poly()
     diff = poly - CyclicSum((a-b)**2*(a-c)**2*lifted_sym).doit().as_poly(a, b, c, domain=coeff.domain)
     diff = diff.div(CyclicProduct((a-b)**2).doit().as_poly(a, b, c, domain=coeff.domain))[0]
-    sol_diff = _structsos_dense_symmetric(coeff.from_poly(diff))
+    from .solver import _structural_sos_3vars_cyclic
+    sol_diff = _structural_sos_3vars_cyclic(coeff.from_poly(diff), real=real)
     if sol_diff is not None:
         return CyclicSum(lifted_sym * (a-b)**2*(a-c)**2) + CyclicProduct((a-b)**2) * sol_diff
 

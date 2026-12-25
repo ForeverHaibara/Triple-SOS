@@ -7,6 +7,8 @@ from ....utils import CyclicSum
 
 
 if TYPE_CHECKING:
+    from typing import Optional
+
     from sympy.polys.rings import PolyElement
 
     from .utils import Coeff
@@ -29,11 +31,13 @@ def _as_expr(p: 'PolyElement'):
     return p.as_expr()
 
 
-def structsos_decic_symmetric(coeff: 'Coeff'):
+def structsos_decic_symmetric(coeff: 'Coeff', chart: 'Optional[SymmetricChart]' = None):
     """Try a symmetric decic whose axis has two quadruple roots and a double root."""
     if coeff.total_degree() != 10 or not coeff.is_symmetric():
         return None
-    return _structsos_decic_symmetric(SymmetricChart(coeff))
+    if chart is None:
+        chart = SymmetricChart(coeff)
+    return _structsos_decic_symmetric(chart)
 
 
 def _structsos_decic_symmetric(chart: 'SymmetricChart'):
