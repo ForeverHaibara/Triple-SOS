@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 from sympy import Add, Expr, Integer, Mul, Poly
 from sympy.combinatorics import CyclicGroup
 
+from ..bivariate import homogenize_sos
 from ..univariate import prove_univariate
 from ..utils import DomainExpr
 from ....utils.expressions import CyclicSum
@@ -402,6 +403,88 @@ def _structsos_sparse_amgm(coeff):
         return AMGM3(coeff).solve(getv(monoms[0]), monoms[0], getv(monoms[1]), monoms[1])
 
 
+def _fixed_exponent_polys(coeff: 'Coeff', k: int):
+    """Recover candidates for f(t, 1) in `sum_cyc a**k * f(b, c)`"""
+    a = coeff.gens[0]
+    K = coeff.domain.get_field()
+    # Split an orbit equally among all positions with exponent k.
+    terms = {(m[1],): K.convert(v) / m.count(k)
+             for m, v in coeff.items() if m[0] == k}
+    q = Poly.from_dict(terms, a, domain=K)
+    j = coeff.total_degree() - 2*k
+    if j < 0 or j == k:
+        yield q
+        return
+
+    # Only (k, k, j) admits two different representatives. Shifting weight
+    # between them leaves the cyclic sum unchanged, even for a missing orbit.
+    delta = Poly.from_dict({(k,): 1, (j,): -1}, a, domain=K)
+    if q(1) == 0:
+        # A nonnegative polynomial vanishing at 1 must also have q'(1) = 0.
+        yield q - delta.mul_ground(q.diff()(1) / (k-j))
+        return
+
+    yield q
+    weight = terms.get((k,))
+    if weight:
+        # Also try assigning the entire orbit to either representative.
+        yield q + delta.mul_ground(weight)
+        yield q - delta.mul_ground(weight)
+
+
+def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional[Expr]:
+    """
+    Prove a cyclic form as `sum_cyc a**k * f(b, c)` for a common exponent k.
+    Each monomial must contain k, which leaves at most three candidates.
+
+    Examples
+    --------
+    => s(ab(a-b)2(a4-3a3b+2a2b2+3b4))
+
+    :: ineqs = []
+
+    => s(c8(a-b)2(a4-3a3b+2a2b2+3b4))
+
+    => s(a2(b3-2c3)2)
+
+    => s(a2(b-c)2(b2+2c2)2)
+
+    => s((a-b)2(a3+2b3)2)
+
+    => s(a6(b+2c)2)
+
+    => s(a2((b3-2b2c)2+c6))
+
+    => s(a2(b3-(1+sqrt(2))b2c+sqrt(2)c3)2)
+    """
+    monoms = iter(coeff.keys())
+    exponents = set(next(monoms, ()))
+    for m in monoms:
+        exponents.intersection_update(m)
+        if not exponents:
+            return None
+
+    a, b, c = coeff.gens
+    d = coeff.total_degree()
+    # Prefer lower-degree univariate problems within each domain.
+    for whole in (True, False):
+        if whole and (not real or d % 2):
+            continue
+        if not whole and real >= 2:
+            break
+        interval = (None, None) if whole else (0, None)
+        for k in sorted(exponents, reverse=True):
+            if whole and k % 2:
+                continue
+            for q in _fixed_exponent_polys(coeff, k):
+                proof = prove_univariate(q, interval, return_type='list')
+                if proof is None:
+                    continue
+                u = homogenize_sos(proof[0][1], d-k, b, c)
+                v = homogenize_sos(proof[1][1], d-k-1, b, c)
+                return coeff.cyclic_sum(a**k * (u + b*v))
+
+
 #####################################################################
 #
 #                          Heuristic method
@@ -645,20 +728,7 @@ class Hnmr(DomainExpr):
 
 
 def structsos_heuristic(coeff: 'Coeff', real=True):
-    """
-    Solve high-degree but sparse inequalities by heuristic method.
-    It subtracts some structures from the inequality and calls
-    the recursion function to solve the problem.
-
-    WARNING: Only call this function when degree > 6. And make sure that
-    coeff.clear_zero() to remove zero terms on the border.
-
-    Examples
-    -------
-    s(ab(a-b)2(a4-3a3b+2a2b2+3b4))
-
-    s(c8(a-b)2(a4-3a3b+2a2b2+3b4))
-    """
+    """Subtract a symmetric hexagon and recursively solve the remainder."""
     degree = coeff.total_degree()
     if degree <= 6:
         return None
@@ -674,9 +744,6 @@ def structsos_heuristic(coeff: 'Coeff', real=True):
     monoms = coeff.terms() # this is sorted
     if monoms[0][1] < 0 or monoms[-1][1] < 0 or monoms[-1][0][0] != 0:
         return None
-
-    a, b, c = coeff.gens
-    CyclicSum = coeff.cyclic_sum
 
     border1, border2 = [], []
     for (i,j,k), v in monoms[::-1]:
@@ -694,23 +761,6 @@ def structsos_heuristic(coeff: 'Coeff', real=True):
 
     if len(border1) == 1 and border1[0][0] * 2 == degree:
         return None
-
-    # print('Coeff =' , coeff.as_poly())
-    # print('Border1 =', border1)
-    # print('Border2 =', border2)
-
-    for border in (border1, border2):
-        if len(border) * 3 == len(coeff):
-            # all coefficients are on the border
-            border_poly = Poly.from_dict(dict(border), gens = (a,))
-            border_proof = prove_univariate(border_poly, (0, None), return_type='expr')
-            if border_proof is not None:
-                if border is border1:
-                    border_proof = border_proof.xreplace({a: c}).xreplace({c: a / b}).together() * b**degree
-                else:
-                    border_proof = border_proof.xreplace({a: b / c}).together() * a**i0 * c**(degree - i0)
-                border_proof = CyclicSum(border_proof)
-            return border_proof
 
     c0 = border1[0][1]
     c0_ = border1[-1][1]

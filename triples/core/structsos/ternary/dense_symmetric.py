@@ -110,6 +110,8 @@ def structsos_trivial_additive(coeff: 'Coeff', real=1):
     """
     Solve trivial cyclic inequalities with nonnegative coefficients.
     """
+    if real >= 2 and any(i % 2 for m in coeff.keys() for i in m):
+        return None
     if any(_ < 0 for _ in map(coeff.wrap, coeff.values())):
         return None
 
