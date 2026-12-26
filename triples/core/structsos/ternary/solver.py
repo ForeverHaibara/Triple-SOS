@@ -3,7 +3,7 @@ from typing import Union, Dict, Tuple, Optional, TYPE_CHECKING
 from sympy import QQ
 from sympy.polys.polyerrors import BasePolynomialError
 
-from .sparse import structsos_cyclic_side, structsos_heuristic, structsos_sparse
+from .sparse import structsos_cyclic_side, structsos_sparse
 from .dense_cyclic import structsos_ternary_dense_cyclic
 from .dense_symmetric import (
     _structsos_lifted_vr, structsos_trivial_additive, structsos_liftfree_vr,
@@ -183,7 +183,7 @@ def _structural_sos_3vars_cyclic(
         if solution is not None:
             return solution
 
-    return structsos_heuristic(coeff, real=real)
+    return None
 
 
 @structsos_extract_factors

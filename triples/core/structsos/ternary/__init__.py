@@ -13,11 +13,10 @@ from .solver import (
     _structural_sos_3vars_cyclic,
     structural_sos_3vars,
 )
-from .sparse import structsos_heuristic, structsos_sparse
+from .sparse import structsos_sparse
 
 __all__ = [
     'structsos_sparse',
-    'structsos_heuristic',
     'structsos_liftfree_vr',
     'structsos_quadratic',
     'structsos_acyclic_quadratic',
