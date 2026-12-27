@@ -1,9 +1,8 @@
 from functools import lru_cache
-from itertools import accumulate
 from math import gcd
 from typing import TYPE_CHECKING, Tuple, List, Optional, Any
 
-from sympy import Add, QQ
+from sympy import Add, Poly, QQ
 
 if TYPE_CHECKING:
     from typing import Dict
@@ -210,8 +209,9 @@ def _adjust_weights(coeff: 'Coeff', base, d: int, lo: int, hi: int):
             yield positive
 
 
-def _lift_powers(coeff, q, lo, hi, budget, moment):
+def _lift_powers(coeff: 'Coeff', q: Poly, budget, moment):
     """Screen powers of a+b+c before expanding the lifted polynomial."""
+    lo, hi = q.EM()[0], q.degree()
     limit = 3
     # Multiplication by a+b+c triples both the moment and budget, and
     # increases hi by one. Each B contributes -6(i-j) to the moment.
@@ -236,7 +236,7 @@ def _lift_powers(coeff, q, lo, hi, budget, moment):
     while moment > 6*(hi+first-lo)*budget:
         first += 1
     for a, b in ((1, 2), (2, 1), (1, 3), (3, 1), (2, 3), (3, 2), (4, 5), (5, 4)):
-        value = sum(v*a**i*b**(hi-i) for i, v in enumerate(q))
+        value = coeff.wrap(q.rep.eval(q.domain(a)/b) * b**hi)
         if not value > 0:
             return
         if not moment:
@@ -302,20 +302,16 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
         return None
 
     # q(t) = f(1,1,t)/(t-1)^2. Each B costs t^i+t^j on this axis.
-    q = coeff.rep.evaluate(0, 1).evaluate(0, 1).to_dense()
-    if len(q) < 3:
+    axis_poly = coeff.from_rep(coeff.rep.evaluate(0, 1).evaluate(0, 1)).as_poly()
+    t, K = axis_poly.gen, axis_poly.domain
+    q, axis_rem = axis_poly.div(Poly([1, -2, 1], t, domain=K))
+    if not axis_rem.is_zero or q.is_zero:
         return None
-    q.reverse()
-    for _ in range(2):
-        q = list(accumulate(q))
-        if q.pop():
-            return None
-    budget = coeff.wrap(sum(q)) / 2
+    budget = coeff.wrap(q.rep.eval(K.one)) / 2
     if not budget > 0:
         return None
-    lo = next(i for i, v in enumerate(q) if v)
-    hi = len(q) - 1
-    if coeff.wrap(q[lo]) < 0 or coeff.wrap(q[hi]) < 0:
+    lo, hi = q.EM()[0], q.degree()
+    if coeff.wrap(q.rep.nth(lo)) < 0 or coeff.wrap(q.rep.LC()) < 0:
         return None
 
     from .solver import _structural_sos_3vars_cyclic
@@ -326,9 +322,9 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
     if not any(diffs):
         return None
     moment = sum(v*(x-y)*(y-z)*(x-z) for (x, y, z), v in zip(partitions, diffs) if v)
-    q = [coeff.wrap(v) for v in q]
+    linear = Poly([1, 2], t, domain=K)
     remaining = 3
-    for r in _lift_powers(coeff, q, lo, hi, budget, abs(moment)):
+    for r in _lift_powers(coeff, q, budget, abs(moment)):
         current = coeff
         if r:
             current = coeff.from_rep(coeff.rep * sum(coeff.ring.gens)**r)
@@ -342,11 +338,10 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
         if max(sizes, default=0) > 3*mass or sum(sizes) > 4*mass:
             continue
 
-        # The lifted axis is q(t)*(t+2)^r.
-        lifted = q
-        for _ in range(r):
-            lifted = [2*u+v for u, v in zip(lifted+[0], [0]+lifted)]
-        lifted = lifted + [coeff.convert(0)] * (d+r+1-len(lifted))
+        lifted = q * linear**r
+        # Index by exponent for in-place subtraction of each candidate's weights.
+        lifted_coeffs = [coeff.wrap(v) for v in reversed(lifted.rep.to_list())]
+        lifted_coeffs.extend([coeff.convert(0)] * (d+r+1-len(lifted_coeffs)))
         seen = []
         for result in _cyclic_candidates(current, terms, partitions, lo, hi+r):
             if result is None:
@@ -355,7 +350,7 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
             if not weights or weights in seen:
                 continue
             seen.append(weights)
-            axis = lifted.copy()
+            axis = lifted_coeffs.copy()
             for (i, j, _), v in weights.items():
                 axis[i] -= v
                 axis[j] -= v
