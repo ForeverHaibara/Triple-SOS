@@ -500,7 +500,7 @@ def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
         return _cyclic_side_with_remainder(coeff, real)
 
 
-def _cyclic_side_with_remainder(coeff: 'Coeff', real: int) -> Optional["Expr"]:
+def _cyclic_side_with_remainder(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
     """Try `F = sum_cyc a^k (b-c)^2 h(b,c) + R` with symmetric R."""
     from .dense_cyclic import _subtract_square
     from .dense_symmetric import sym_axis

@@ -1,8 +1,13 @@
 from functools import lru_cache
-from math import gcd
 from typing import TYPE_CHECKING, Tuple, List, Optional, Any
 
 from sympy import Add, Poly, QQ
+try:
+    from sympy.external.gmpy import lcm
+except ImportError:
+    from math import gcd
+    lcm = lambda a, b: a//gcd(a, b)*b
+
 
 if TYPE_CHECKING:
     from typing import Dict
@@ -13,6 +18,10 @@ if TYPE_CHECKING:
 
     Monomial = Tuple[int, int, int]
     Direction = Tuple[Tuple[Monomial, int], ...]
+
+
+_MAX_LIFT_LIMIT = 3
+_MAX_SYMMETRIC_SOLVES = 3
 
 
 def _square_terms(i: int, j: int, k: int):
@@ -68,7 +77,8 @@ def _cyclic_sweep(terms, partitions, adaptive: bool = True):
             return None
 
         if len(choices) > 1:
-            # Prefer the largest decrease in the sum of absolute coefficients.
+            # Among multiple choices,
+            # prefer the largest decrease in the sum of absolute coefficients.
             def score(m):
                 return sum(abs(rem.get(t, 0)) - abs(rem.get(t, 0) - v*w)
                            for t, w in _square_terms(*m))
@@ -125,9 +135,9 @@ def _kernel_directions(d: int):
     return tuple(sorted(directions, key=len))
 
 
-def _median_step(w: dict, d: List[Tuple[Any, Any]], p: dict, N=None):
+def _median_step(w: dict, d: List[Tuple[Any, Any]], p: dict, N = 0):
     """
-    Minimize `sum_t p_m |w_m + t*d_m|`. If `N` is provided,
+    Minimize `sum_t p_m |w_m + t*d_m|`. If `N != 0` is provided,
     the result is rounded to the nearest multiple of `1/N`.
     """
     # Each summand has breakpoint -w_m/c_m and slope magnitude p_m*|c_m|.
@@ -154,7 +164,9 @@ def _median_step(w: dict, d: List[Tuple[Any, Any]], p: dict, N=None):
 
 
 def _adjust_weights(coeff: 'Coeff', base, d: int, lo: int, hi: int):
-    """Try two short coordinate descents starting from the fixed sweep."""
+    """
+    Try two short coordinate descents starting from the fixed sweep.
+    """
     signed = {}
     for (i, j, k), v in base.items():
         if i > j:
@@ -162,12 +174,14 @@ def _adjust_weights(coeff: 'Coeff', base, d: int, lo: int, hi: int):
         else:
             signed[j, i, k] = -v
 
-    scale = None
+    scale = 0
     if coeff.domain.is_QQ:
         scale = 1
         for v in coeff.rep.values():
-            n = int(v.denominator)
-            scale = scale // gcd(scale, n) * n
+            scale = lcm(scale, v.denominator)
+            if scale > 1073741824:
+                scale = 0
+                break
 
     low, high = min(coeff.keys())[0], max(coeff.keys())[0]
     directions = _kernel_directions(d)
@@ -185,7 +199,7 @@ def _adjust_weights(coeff: 'Coeff', base, d: int, lo: int, hi: int):
         for _ in range(2):
             changed = False
             for direction in directions:
-                t = _median_step(weights, direction, prices, scale)
+                t = _median_step(weights, direction, prices, N=scale)
                 if not t:
                     continue
                 changed = True
@@ -209,10 +223,13 @@ def _adjust_weights(coeff: 'Coeff', base, d: int, lo: int, hi: int):
             yield positive
 
 
-def _lift_powers(coeff: 'Coeff', q: Poly, budget, moment):
-    """Screen powers of a+b+c before expanding the lifted polynomial."""
+def _lift_powers(coeff: 'Coeff', q: Poly, budget, moment, limit=_MAX_LIFT_LIMIT):
+    """
+    Screen powers of `a+b+c` before expanding the lifted polynomial.
+    Skip powers that are not feasible.
+    """
     lo, hi = q.EM()[0], q.degree()
-    limit = 3
+
     # Multiplication by a+b+c triples both the moment and budget, and
     # increases hi by one. Each B contributes -6(i-j) to the moment.
     if not moment > 6*(hi-lo)*budget:
@@ -281,6 +298,11 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
     Try the original degree first, then multiply by (a+b+c)^r for r <= 3.
     Allow three symmetric remainder solves across all lifts.
 
+    ### Moment
+
+    The moment is the value `M(f) = 2(f(a,b,c)-f(b,a,c))/((a-b)(a-c)(b-c)), (a,b,c)->(1,1,1)`.
+    Each `B(i,j,k)` contributes `-6(i-j)` to the moment.
+
     Examples
     --------
     => s(3a6b3-2a6bc2+3a6c3-2a5b3c-2a5c4-2a4b2c3+2a3b3c3)
@@ -323,7 +345,7 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
         return None
     moment = sum(v*(x-y)*(y-z)*(x-z) for (x, y, z), v in zip(partitions, diffs) if v)
     linear = Poly([1, 2], t, domain=K)
-    remaining = 3
+    remaining = _MAX_SYMMETRIC_SOLVES
     for r in _lift_powers(coeff, q, budget, abs(moment)):
         current = coeff
         if r:
@@ -370,8 +392,7 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
                 if r:
                     points = ((1, 1, 2), (2, 2, 1), (1, 1, 3), (3, 3, 1), (2, 1, 0),
                               (1, 2, 3), (1, 2, 4), (1, 1, 6), (6, 6, 1))
-                    if any(sum(v*x**i*y**j*z**k for (i, j, k), v in rem.items()) < 0
-                           for x, y, z in points):
+                    if any(coeff.wrap(remainder.rep(*point)) < 0 for point in points):
                         continue
                     remaining -= 1
                 sol = _structural_sos_3vars_cyclic(remainder, real=real)
