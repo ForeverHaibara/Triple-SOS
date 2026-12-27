@@ -210,9 +210,66 @@ def _adjust_weights(coeff: 'Coeff', base, d: int, lo: int, hi: int):
             yield positive
 
 
+def _lift_powers(coeff, q, lo, hi, budget, moment):
+    """Screen powers of a+b+c before expanding the lifted polynomial."""
+    limit = 3
+    # Multiplication by a+b+c triples both the moment and budget, and
+    # increases hi by one. Each B contributes -6(i-j) to the moment.
+    if not moment > 6*(hi-lo)*budget:
+        yield 0
+    if limit < 1 or moment > 6*(hi+limit-lo)*budget:
+        return
+
+    # At an unequal positive boundary zero every B must contain abc.
+    # Such columns cannot account for an asymmetric boundary.
+    edge = [(i, j, v) for (i, j, k), v in coeff.rep.items() if not k]
+    if any(v != coeff.rep.get((j, i, 0), 0) for i, j, v in edge):
+        for a, b in ((1, 2), (2, 1), (1, 3), (3, 1)):
+            if not sum(v*a**i*b**j for i, j, v in edge):
+                return
+
+    # At t=a/b, sum w*(t^i+t^j) <= q(t)*(t+2)^r. For a fixed gap
+    # |i-j| the cheapest pair touches lo or hi+r. Clear denominators
+    # by multiplying by b^(hi+r). Test the largest power first since
+    # multiplying any feasible decomposition by a+b+c preserves feasibility.
+    first = 1
+    while moment > 6*(hi+first-lo)*budget:
+        first += 1
+    for a, b in ((1, 2), (2, 1), (1, 3), (3, 1), (2, 3), (3, 2), (4, 5), (5, 4)):
+        value = sum(v*a**i*b**(hi-i) for i, v in enumerate(q))
+        if not value > 0:
+            return
+        if not moment:
+            continue
+        for r in range(limit, first-1, -1):
+            bound = 6*value*(a+2*b)**r
+            cost = moment*3**r
+            end = hi+r if a < b else lo
+            other = range(lo, hi+r) if a < b else range(lo+1, hi+r+1)
+            base = a**end*b**(hi+r-end)
+            if not any(cost*(base + a**j*b**(hi+r-j)) <= bound*abs(end-j) for j in other):
+                first = r+1
+                if first > limit:
+                    return
+                break
+    yield from range(first, limit+1)
+
+
+def _cyclic_candidates(coeff, terms, partitions, lo, hi):
+    # Keep the fixed sweep even when its remainder fails the axis test.
+    base = _cyclic_sweep(terms, partitions, adaptive=False)
+    yield base
+    yield _cyclic_sweep(terms, partitions, adaptive=True)
+    # The cached direction table takes O(d^3) space.
+    d = coeff.total_degree()
+    if d <= 32 and base and base[0]:
+        for weights in _adjust_weights(coeff, base[0], d, lo, hi):
+            yield weights, None
+
+
 def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['Expr']:
     """
-    Reduce a centred ternary cyclic form to a symmetric form of the same degree.
+    Reduce a centred ternary cyclic form to a symmetric form.
 
     Write `B(i,j,k) = sum_cyc a^i b^j c^k (a-b)^2`. For `x > y > z` let `D(x,y,z)`
     be the coefficient of (x,y,z) minus that of (y,x,z). Swapping i and j
@@ -220,6 +277,9 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
     weights. Try the widest pair first, then choose pairs by local cancellation.
     If both fail, try reducing the weighted sum of absolute coefficients
     along kernel directions. The symmetric remainder still needs a proof.
+
+    Try the original degree first, then multiply by (a+b+c)^r for r <= 3.
+    Allow three symmetric remainder solves across all lifts.
 
     Examples
     --------
@@ -234,6 +294,8 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
     => s((a-b)2(b2c5+b3c4))
 
     => (s(a2c))3(s(a))3-243p(a3)(s(a3))
+
+    => s(a7b3+a7c3+a6b4-a6c4-a6b3c-a6bc3)
     """
     d = coeff.total_degree()
     if real >= 2 or d < 3 or coeff.domain.is_Composite:
@@ -256,65 +318,74 @@ def structsos_ternary_dense_cyclic(coeff: 'Coeff', real: int = 1) -> Optional['E
     if coeff.wrap(q[lo]) < 0 or coeff.wrap(q[hi]) < 0:
         return None
 
-    # Total weight <= budget, with lo <= i,j <= hi. A single B contributes
-    # at most 3 to any |D| and -6(i-j) to the Vandermonde-weighted sum of D.
-    terms = {m: coeff.wrap(v) for m, v in coeff.rep.items()}
-    partitions = list(_strict_partitions(d))
-    moment = 0
-    for x, y, z in partitions:
-        diff = terms.get((x, y, z), 0) - terms.get((y, x, z), 0)
-        if not diff:
-            continue
-        if abs(diff) > 3*budget:
-            return None
-        moment += diff*(x-y)*(y-z)*(x-z)
-    if abs(moment) > 6*(hi-lo)*budget:
-        return None
-
     from .solver import _structural_sos_3vars_cyclic
 
-    def candidates():
-        # Keep the fixed sweep even when its remainder fails the axis test.
-        base = _cyclic_sweep(terms, partitions, adaptive=False)
-        yield base
-        yield _cyclic_sweep(terms, partitions, adaptive=True)
-        # The cached direction table takes O(d^3) space.
-        if d <= 32 and base and base[0]:
-            for weights in _adjust_weights(coeff, base[0], d, lo, hi):
-                yield weights, None
+    terms = {m: coeff.wrap(v) for m, v in coeff.rep.items()}
+    partitions = list(_strict_partitions(d))
+    diffs = [terms.get((x, y, z), 0) - terms.get((y, x, z), 0) for x, y, z in partitions]
+    if not any(diffs):
+        return None
+    moment = sum(v*(x-y)*(y-z)*(x-z) for (x, y, z), v in zip(partitions, diffs) if v)
+    q = [coeff.wrap(v) for v in q]
+    remaining = 3
+    for r in _lift_powers(coeff, q, lo, hi, budget, abs(moment)):
+        current = coeff
+        if r:
+            current = coeff.from_rep(coeff.rep * sum(coeff.ring.gens)**r)
+            terms = {m: coeff.wrap(v) for m, v in current.rep.items()}
+            partitions = list(_strict_partitions(d+r))
+            diffs = [terms.get((x, y, z), 0) - terms.get((y, x, z), 0) for x, y, z in partitions]
 
-    # Pad q to degree d.
-    q = [coeff.wrap(v) for v in q] + [coeff.convert(0)] * (d+1-len(q))
-    seen = []
-    for result in candidates():
-        if result is None:
+        # A single B contributes at most 3 to one |D| and 4 in total.
+        mass = budget*3**r
+        sizes = [abs(v) for v in diffs if v]
+        if max(sizes, default=0) > 3*mass or sum(sizes) > 4*mass:
             continue
-        weights, rem = result
-        if not weights or weights in seen:
-            continue
-        seen.append(weights)
-        axis = q.copy()
-        for (i, j, _), v in weights.items():
-            axis[i] -= v
-            axis[j] -= v
-        axis = [v for v in axis if v]
-        if axis and (axis[0] < 0 or axis[-1] < 0 or sum(axis) < 0):
-            continue
-        if rem is None:
-            rem = terms.copy()
-            for m, v in weights.items():
-                _subtract_square(rem, m, v)
-        remainder = coeff.from_dict(rem)
-        sol = 0
-        if remainder:
-            # Never recurse on a nonsymmetric form of the same degree, even
-            # if rounding in RR spoils exact cancellation.
-            if not remainder.is_symmetric():
+
+        # The lifted axis is q(t)*(t+2)^r.
+        lifted = q
+        for _ in range(r):
+            lifted = [2*u+v for u, v in zip(lifted+[0], [0]+lifted)]
+        lifted = lifted + [coeff.convert(0)] * (d+r+1-len(lifted))
+        seen = []
+        for result in _cyclic_candidates(current, terms, partitions, lo, hi+r):
+            if result is None:
                 continue
-            sol = _structural_sos_3vars_cyclic(remainder, real=real)
-            if sol is None:
+            weights, rem = result
+            if not weights or weights in seen:
                 continue
-        a, b, c = coeff.gens
-        h = Add(*(v*a**i*b**j*c**k for (i, j, k), v in weights.items()))
-        return coeff.cyclic_sum(h*(a-b)**2) + sol
+            seen.append(weights)
+            axis = lifted.copy()
+            for (i, j, _), v in weights.items():
+                axis[i] -= v
+                axis[j] -= v
+            axis = [v for v in axis if v]
+            if axis and (axis[0] < 0 or axis[-1] < 0 or sum(axis) < 0):
+                continue
+            if rem is None:
+                rem = terms.copy()
+                for m, v in weights.items():
+                    _subtract_square(rem, m, v)
+            remainder = current.from_dict(rem)
+            sol = 0
+            if remainder:
+                # Rounding in RR may spoil exact cancellation.
+                if not remainder.is_symmetric():
+                    continue
+                if r:
+                    points = ((1, 1, 2), (2, 2, 1), (1, 1, 3), (3, 3, 1), (2, 1, 0),
+                              (1, 2, 3), (1, 2, 4), (1, 1, 6), (6, 6, 1))
+                    if any(sum(v*x**i*y**j*z**k for (i, j, k), v in rem.items()) < 0
+                           for x, y, z in points):
+                        continue
+                    remaining -= 1
+                sol = _structural_sos_3vars_cyclic(remainder, real=real)
+                if sol is None:
+                    if not remaining:
+                        return None
+                    continue
+            a, b, c = coeff.gens
+            CyclicSum = coeff.cyclic_sum
+            h = Add(*(v*a**i*b**j*c**k for (i, j, k), v in weights.items()))
+            return (CyclicSum(h*(a-b)**2) + sol) / CyclicSum(a)**r
     return None

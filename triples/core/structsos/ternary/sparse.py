@@ -2,7 +2,7 @@ from itertools import combinations, permutations
 from math import gcd
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
-from sympy import Expr, Integer, Mul, Poly
+from sympy import Integer, Mul, Poly
 
 from ..bivariate import homogenize_sos
 from ..univariate import prove_univariate
@@ -10,7 +10,7 @@ from ..utils import DomainExpr
 from ....utils.expressions import CyclicSum
 
 if TYPE_CHECKING:
-    from sympy import Rational
+    from sympy import Expr, Rational
 
     from ....utils.expressions import Coeff
 
@@ -92,7 +92,7 @@ class CoeffMonom:
     def area(self) -> int:
         x, y, z = self.monom
         return x**2+y**2+z**2-x*y-y*z-z*x
-    def as_monom(self, a, b, c) -> Expr:
+    def as_monom(self, a, b, c) -> "Expr":
         return a**self[0]*b**self[1]*c**self[2]
     def cycle(self) -> Tuple['CoeffMonom']:
         x, y, z = self.monom
@@ -192,7 +192,7 @@ class AMGM3(DomainExpr):
         m2expr = a**m2[0]*b**m2[1]*c**m2[2]
         return CyclicSum((sum(w*a**i*b**j*c**k for (i,j,k), w in weight.items()) - m2expr).together())
 
-    def local_ineq(self, m1, p, m2) -> Optional[Tuple[Expr, int, int]]:
+    def local_ineq(self, m1, p, m2) -> Optional[Tuple["Expr", int, int]]:
         """
         Solve CyclicSum(..*m1.as_monom(a,b,c) + ..*p.as_monom(a,b,c) + ..*m2.as_monom(a,b,c)) >= 0
         where m1, p, m2 are collinear.
@@ -431,7 +431,7 @@ def _fixed_exponent_polys(coeff: 'Coeff', k: int):
         yield q - delta.mul_ground(weight)
 
 
-def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional[Expr]:
+def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
     """
     Prove a cyclic form as `sum_cyc a**k * f(b, c)` for a common exponent k.
     Each monomial must contain k, which leaves at most three candidates.
