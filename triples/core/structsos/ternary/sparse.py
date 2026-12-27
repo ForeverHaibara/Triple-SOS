@@ -431,14 +431,36 @@ def _fixed_exponent_polys(coeff: 'Coeff', k: int):
         yield q - delta.mul_ground(weight)
 
 
+def _prove_side(q: Poly, degree: int, b, c, interval):
+    proof = prove_univariate(q, interval, return_type='list')
+    if proof is None:
+        return None
+    return (homogenize_sos(proof[0][1], degree, b, c)
+            + b*homogenize_sos(proof[1][1], degree-1, b, c))
+
+
+def _common_exponents(monoms):
+    monoms = iter(monoms)
+    exponents = set(next(monoms, ()))
+    for m in monoms:
+        exponents.intersection_update(m)
+        if not exponents:
+            break
+    return sorted(exponents, reverse=True)
+
+
 def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
     """
     Prove a cyclic form as `sum_cyc a**k * f(b, c)` for a common exponent k.
     Each monomial must contain k, which leaves at most three candidates.
+    For centred forms also try a common exponent just in the alternating
+    part, leaving a symmetric remainder to prove separately.
 
     Examples
     --------
     => s(ab(a-b)2(a4-3a3b+2a2b2+3b4))
+
+    => s(a3b2c(b-c)2(b2-bc+2c2)2)+s(a5(b-c))2
 
     :: ineqs = []
 
@@ -456,13 +478,7 @@ def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
 
     => s(a2(b3-(1+sqrt(2))b2c+sqrt(2)c3)2)
     """
-    monoms = iter(coeff.keys())
-    exponents = set(next(monoms, ()))
-    for m in monoms:
-        exponents.intersection_update(m)
-        if not exponents:
-            return None
-
+    exponents = _common_exponents(coeff.keys())
     a, b, c = coeff.gens
     d = coeff.total_degree()
     # Prefer lower-degree univariate problems within each domain.
@@ -472,13 +488,66 @@ def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
         if not whole and real >= 2:
             break
         interval = (None, None) if whole else (0, None)
-        for k in sorted(exponents, reverse=True):
+        for k in exponents:
             if whole and k % 2:
                 continue
             for q in _fixed_exponent_polys(coeff, k):
-                proof = prove_univariate(q, interval, return_type='list')
-                if proof is None:
-                    continue
-                u = homogenize_sos(proof[0][1], d-k, b, c)
-                v = homogenize_sos(proof[1][1], d-k-1, b, c)
-                return coeff.cyclic_sum(a**k * (u + b*v))
+                side = _prove_side(q, d-k, b, c, interval)
+                if side is not None:
+                    return coeff.cyclic_sum(a**k * side)
+
+    if real < 2 and not coeff.domain.is_Composite:
+        return _cyclic_side_with_remainder(coeff, real)
+
+
+def _cyclic_side_with_remainder(coeff: 'Coeff', real: int) -> Optional["Expr"]:
+    """Try `F = sum_cyc a^k (b-c)^2 h(b,c) + R` with symmetric R."""
+    from .dense_cyclic import _subtract_square
+    from .dense_symmetric import sym_axis
+    from .solver import _structural_sos_3vars_cyclic
+
+    # Missing reflected terms have the same exponents as their partners.
+    exponents = _common_exponents((i, j, k) for (i, j, k), v in coeff.items()
+                                  if v != coeff.rep.get((i, k, j), 0))
+    if not exponents:
+        return None
+
+    a, b, c = coeff.gens
+    d = coeff.total_degree()
+    K = coeff.domain.get_field()
+    square = Poly((a-1)**2, a, domain=K)
+    q, rest = sym_axis(coeff, d).div(square)
+    if not rest.is_zero or q.is_zero:
+        return None
+    delta = coeff - coeff.from_dict({(i, k, j): v for (i, j, k), v in coeff.items()})
+    for k in exponents:
+        # F - F(a,c,b) determines g(t) = h(t,1) - h(1,t). The same
+        # derivative correction handles repeated exponents as in the direct case.
+        n = d-k-2
+        if n < 1:
+            continue
+        g, rest = next(_fixed_exponent_polys(delta, k)).div(square)
+        if not rest.is_zero:
+            continue
+        # On the axis q >= h(t,1) + h(1,t) >= |g(t)| for t >= 0.
+        if any(coeff.wrap(q.rep.eval(t)) < abs(coeff.wrap(g.rep.eval(t)))
+               for t in (K.zero, K.one/2, K(2), K.one/4, K(4), K.one/10, K(10))):
+            continue
+        # Guess the palindromic sum by pairing coefficients of q. This is
+        # only a candidate: both h and the remainder still need a proof.
+        axis = [coeff.wrap(q.rep.nth(i)) for i in range(n+1)]
+        h = [(coeff.unwrap(min(axis[i], axis[n-i])) + g.rep.nth(i))/2 for i in range(n+1)]
+        side = _prove_side(Poly.from_list(h[::-1], a, domain=K), n, b, c, (0, None))
+        if side is None:
+            continue
+        rem = dict(coeff.items())
+        for i, v in enumerate(h):
+            if v:
+                _subtract_square(rem, (i, n-i, k), v)
+        remainder = coeff.from_dict(rem)
+        if not remainder.is_symmetric():
+            continue
+        sol = _structural_sos_3vars_cyclic(remainder, real=real) if remainder else 0
+        if sol is not None:
+            return coeff.cyclic_sum(a**k * (b-c)**2 * side) + sol
+    return None
