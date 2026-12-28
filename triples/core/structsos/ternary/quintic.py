@@ -501,7 +501,7 @@ class _QuinticFull:
             for j, value in zip(free, values):
                 entries[j] = value
             for i, row in zip(pivots, equations):
-                entries[i] = -row[-1] - sum(row[j]*entries[j] for j in free)
+                entries[i] = -row[-1] - sum((row[j]*entries[j] for j in free), K.zero)
             return matrix(entries)
 
         if not free:

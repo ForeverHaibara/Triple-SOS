@@ -1078,10 +1078,12 @@ def _prove_axis22_disc3(coeff: "Coeff", margin: "PolyElement") -> Optional["Expr
         coeff.symmetric_sum(weight.as_expr().xreplace(replace)*(a-b)**(2*i+2)*(c-d)**2)
         for i, weight in enumerate(layers) if weight
     )) / 16
-    scale, triple_weight = triple_weight.primitive()
-    triple_proof = coeff.to_sympy(scale) * coeff.symmetric_sum(
-        triple_weight.as_expr().together()*(a-b)**2*(a-c)**2*(b-c)**2
-    )
+    triple_proof = Add()
+    if triple_weight:
+        scale, triple_weight = triple_weight.primitive()
+        triple_proof = coeff.to_sympy(scale) * coeff.symmetric_sum(
+            triple_weight.as_expr().together()*(a-b)**2*(a-c)**2*(b-c)**2
+        )
     return remainder + common_weight.as_expr()*Add(axis_proof, triple_proof)
 
 

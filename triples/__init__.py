@@ -4,7 +4,7 @@ from .core import sum_of_squares, StructuralSOS, LinearSOS, SDPSOS, SOSPoly
 
 from .sdp import SDPProblem, congruence
 
-__version__ = "0.3.1"
+__version__ = "0.4.0.dev"
 
 __all__ = [
     '__version__',
