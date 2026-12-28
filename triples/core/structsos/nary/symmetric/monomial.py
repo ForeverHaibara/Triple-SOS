@@ -152,17 +152,17 @@ def _schur_sum(coeff: "Coeff", degree: int, differences: "Differences") -> "Expr
         if not _schur_needs_lifting(m, j):
             if m == 1:
                 # Sum the four-variable identity over the fourth slot.
-                add(native, a-b, scale*a*b*elementary(2, j-1)*(n-j-1)*(n-j-2),
+                add(native, a-b, a*b*elementary(2, j-1).mul_ground(scale*(n-j-1)*(n-j-2)),
                     4*j*factorial(n-2))
-                add(native, (a-b)*(c-xs[3]), scale*elementary(4, j-1), 8*j*factorial(n-4))
+                add(native, (a-b)*(c-xs[3]), elementary(4, j-1).mul_ground(scale), 8*j*factorial(n-4))
             else:
-                add(native, (a-b)*(a+b-c), scale*outside, 4*factorial(n-3))
+                add(native, (a-b)*(a+b-c), outside.mul_ground(scale), 4*factorial(n-3))
             continue
         # Transfer the complement weight to the single marked vertex a.
         # The transfer error is a positive block on two disjoint edges.
         den = N*(N-1)
         single = scale*(N-j)*(N-j-1)/den
-        weight = single*a**m*elementary(1, j)
+        weight = a**m*elementary(1, j).mul_ground(single)
         add(lifted, (a-b)*(a-c), N*weight, 2*factorial(n-3))
         add(lifted, (b-c)*sum((a-x for x in xs[3:]), ring.zero), weight, 4*factorial(n-3))
         divided = outside*complete(3, m-2)
@@ -171,8 +171,8 @@ def _schur_sum(coeff: "Coeff", degree: int, differences: "Differences") -> "Expr
             divided += elementary(3, j-1)*middle + elementary(3, j-2)*a*b*c*complete(3, m-3)
             edge = ((2*N-j-1)*elementary(4, j-1)*complete(2, m-1)
                     + (N-j-1)*elementary(4, j-2)*a*b*complete(2, m-2))
-            add(native, (a-b)*(c-xs[3]), scale*edge, 8*den*factorial(n-4))
-        add(lifted, (a-b)*(a-c)*(b-c), N*single*divided, 6*factorial(n-3))
+            add(native, (a-b)*(c-xs[3]), edge.mul_ground(scale), 8*den*factorial(n-4))
+        add(lifted, (a-b)*(a-c)*(b-c), divided.mul_ground(N*single), 6*factorial(n-3))
 
     def render(table: Dict["PolyElement", "PolyElement"]) -> "Expr":
         return Add(*(SymmetricSum(weight.as_expr()*root.as_expr().factor()**2, coeff.gens, evaluate=False)

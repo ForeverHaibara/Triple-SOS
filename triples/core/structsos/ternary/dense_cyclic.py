@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import TYPE_CHECKING, Tuple, List, Optional, Any
+from typing import TYPE_CHECKING, Tuple, Dict, List, Optional, Any
 
 from sympy import Add, Poly, QQ
 try:
@@ -10,8 +10,6 @@ except ImportError:
 
 
 if TYPE_CHECKING:
-    from typing import Dict
-
     from sympy import Expr
 
     from ....utils.expressions import Coeff
@@ -29,7 +27,7 @@ def _square_terms(i: int, j: int, k: int):
     return ((i+2, j, k), 1), ((i+1, j+1, k), -2), ((i, j+2, k), 1)
 
 
-def _subtract_square(rem: dict, m: Monomial, v):
+def _subtract_square(rem: dict, m: "Monomial", v):
     for (r, s, t), w in _square_terms(*m):
         delta = v*w
         for key in ((r, s, t), (s, t, r), (t, r, s)):
@@ -99,7 +97,7 @@ def _kernel_directions(d: int):
     forms. Build a triangular lift of -3 times each unit difference, then
     cancel D of every nonpivot square with these lifts.
     """
-    lifts: Dict[Monomial, Direction] = {}
+    lifts: Dict["Monomial", "Direction"] = {}
 
     def eliminate(m):
         row = {m: 3}

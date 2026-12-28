@@ -1410,7 +1410,7 @@ class SDPProblem(TransformableDual):
             [1/2,   1,   0,   0],
             [  0,   0,   1, 1/2],
             [1/2,   0, 1/2,   1]])}
-            >>> sdp.decompositions
+            >>> sdp.decompositions # doctest: +NORMALIZE_WHITESPACE
             {0: (Matrix([
             [1, 1/2, 0,  1/2],
             [0,    0, 1, 1/2],
