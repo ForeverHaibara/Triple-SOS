@@ -369,12 +369,42 @@ def test_cyclic_sum_xreplace_large_group(monkeypatch):
     assert a not in result.free_symbols
 
 
-def test_cyclic_sum_xreplace_transform():
+@pytest.mark.parametrize('operator', (CyclicSum, CyclicProduct))
+def test_cyclic_xreplace_trivial_stabilizer(monkeypatch, operator):
+    # The rule fixes all four points, but each image occurs 3! times.
+    symbols = (a, b, c, d)
+    group = SymmetricGroup(4)
+    F = Function('F')
+    cyclic = operator(F(a), symbols, group, evaluate=False)
+    rule = {F(s): s + i for i, s in enumerate(symbols, 1)}
+    visited = []
+    replace = F._xreplace
+
+    def count_replace(self, rule):
+        visited.append(self)
+        return replace(self, rule)
+
+    monkeypatch.setattr(F, '_xreplace', count_replace)
+    result = cyclic.xreplace(rule)
+    assert result == operator.base_func(*(list(rule.values()) * 6))
+    assert len(visited) == 4 and set(visited) == set(rule)
+    assert cyclic.xreplace({s**2: i for i, s in enumerate(symbols)}) is cyclic
+
+
+def test_cyclic_expr_xreplace_transform():
     expr = CyclicSum(2*a, (a, b, c), evaluate=False)
     rule = Transform(lambda term: x, lambda term: term == expr)
     assert expr.xreplace(rule) == x
     rule = Transform(lambda term: Integer(3), lambda term: term == Integer(2))
     assert expr.xreplace(rule) == 3*a + 3*b + 3*c
+
+    # handle noncommutative symbols correctly
+    symbols = (a, b, c)
+    group = SymmetricGroup(3)
+    cyclic = CyclicProduct(a, symbols, group, evaluate=False)
+    U = Function('U', commutative=False)
+    rule = {s: U(s) for s in symbols}
+    assert cyclic.xreplace(rule) == Mul(*(rule[symbols[p(0)]] for p in group.generate()))
 
 
 def test_is_cyclic_expr():

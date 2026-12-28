@@ -693,17 +693,24 @@ class CyclicExpr(Expr):
         expr, symbols, group = self.args
         symbols = tuple(symbols)
         stabilizer = group.pointwise_stabilizer(fixed_points) if fixed_points else None
+        multiplicity = 1
         if stabilizer is not None and stabilizer.is_trivial:
+            # The rule leaves no subgroup to retain, but the body may have
+            # repeated images. Apply the rule before restoring their weight.
             stabilizer = None
-        if stabilizer is None:
-            translations = self._generate_all_translations(symbols, group)
+            images, multiplicity = self._iter_images(expr, symbols, group)
         else:
-            translations = _coset_translations(symbols, group, stabilizer)
+            if stabilizer is None:
+                # Ungroupable rules may depend on the original term order.
+                translations = self._generate_all_translations(symbols, group)
+            else:
+                translations = _coset_translations(symbols, group, stabilizer)
+            images = (_replace_symbols(expr, t) for t in translations)
 
         terms = []
         changed = False
-        for translation in translations:
-            term, matched = _replace_symbols(expr, translation)._xreplace(rule)
+        for image in images:
+            term, matched = image._xreplace(rule)
             terms.append(term)
             changed = changed or matched
         if not changed:
@@ -714,7 +721,10 @@ class CyclicExpr(Expr):
             remaining_symbols = _permute_sequence(symbols, remaining)
             restricted = _project_perm_group(stabilizer, remaining)
             terms = [self.func(term, remaining_symbols, restricted, evaluate=False) for term in terms]
-        return self.base_func(*terms), True
+        result = self.base_func(*terms)
+        if multiplicity != 1:
+            result = self._repeat(result, multiplicity)
+        return result, True
 
     @property
     def is_cyclic_group(self):
