@@ -12,32 +12,42 @@ IGNORE_COMMENT = "triples-syntax: ignore"
 COMPATIBILITY_RULES = {
     "imports": (
         {
+            "module": "math",
+            "name": "comb",
+            "message": "math.comb was not available until Python 3.8",
+        },
+        {
+            "module": "sympy.external.gmpy",
+            "name": "gcd",
+            "message": "sympy.external.gmpy.gcd was not available until SymPy 1.13",
+        },
+        {
             "module": "sympy.external.gmpy",
             "name": "lcm",
-            "message": "lcm is not available in SymPy 1.9",
+            "message": "sympy.external.gmpy.lcm was not available until SymPy 1.13",
         },
         {
             "module": "sympy.matrices.matrixbase",
             "name": "MatrixBase",
-            "message": "sympy.matrices.matrixbase is not available in SymPy 1.9",
+            "message": "sympy.matrices.matrixbase was not available until SymPy 1.13",
         },
         {
             "module": "sympy.polys.matrices.exceptions",
             "name": "DMNonInvertibleMatrixError",
-            "message": "DMNonInvertibleMatrixError is not available in SymPy 1.9",
+            "message": "DMNonInvertibleMatrixError was not available until SymPy 1.13",
         },
     ),
     "attributes": (
         {
             "owner": "sympy.polys.matrices.DomainMatrix",
             "name": "from_list",
-            "message": "from_list is not available in SymPy 1.9",
+            "message": "DomainMatrix.from_list was not available until SymPy 1.10",
         },
     ),
     "calls": (
         {
             "function": "sympy.polys.rings.PolyElement",
-            "message": "construct PolyElement with ring.dtype(data) for SymPy 1.10 compatibility",
+            "message": "PolyElement.__init__ changed since SymPy 1.14, use ring.dtype(data) for compatibility",
         },
     ),
 }

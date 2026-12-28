@@ -9,8 +9,8 @@ from .dense_symmetric import quaternary_dense_dihedral, quaternary_dense_symmetr
 from .quartic import quaternary_quartic
 from .quartic_symmetric import quaternary_quartic_symmetric
 from .quintic import quaternary_quintic_symmetric
-from ..nvars.linear import structsos_nvars_linear
-from ..nvars.quadratic import structsos_nvars_quadratic
+from ..nary.linear import structsos_nary_linear
+from ..nary.quadratic import structsos_nary_quadratic
 
 from ..utils import PolynomialNonpositiveError, PolynomialUnsolvableError, structsos_extract_factors
 from ...preprocess.signs import sign_sos
@@ -24,22 +24,22 @@ if TYPE_CHECKING:
 
 
 SOLVERS_CYCLIC = {
-    1: structsos_nvars_linear,
-    2: structsos_nvars_quadratic,
+    1: structsos_nary_linear,
+    2: structsos_nary_quadratic,
     4: quaternary_quartic,
 }
 
 SOLVERS_SYMMETRIC = {
-    1: structsos_nvars_linear,
-    2: structsos_nvars_quadratic,
+    1: structsos_nary_linear,
+    2: structsos_nary_quadratic,
     3: quaternary_cubic_symmetric,
     4: quaternary_quartic_symmetric,
     5: quaternary_quintic_symmetric,
 }
 
 SOLVERS_SYMMETRIC_NONHOM = {
-    1: structsos_nvars_linear,
-    2: structsos_nvars_quadratic,
+    1: structsos_nary_linear,
+    2: structsos_nary_quadratic,
     3: _quaternary_cubic_partial_symmetric,
 }
 
@@ -55,6 +55,19 @@ def _structural_sos_4vars_symmetric(
     """
     Internal function to solve a 4-var homogeneous symmetric polynomial using structural SOS.
     It does not check the homogeneous / cyclic property of the polynomial to save time.
+
+    Parameters
+    ----------
+    coeff : Union["Poly", Coeff, Dict]
+        The polynomial to solve.
+    real : int, optional
+        If 2, it demands only solutions with variables in R.
+        If 1, it demands solutions with variables in R in prior.
+        If 0, it demands solutions with variables in R+.
+
+        The parameter `real` is only a heuristic rather
+        than a strict enforcement. The main entry will
+        validate the final solution.
     """
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
@@ -131,7 +144,7 @@ def _structural_sos_4vars_dihedral(
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
     if coeff.total_degree() <= 2:
-        sol = structsos_nvars_quadratic(coeff)
+        sol = structsos_nary_quadratic(coeff)
         if sol is not None:
             return sol
 
@@ -150,10 +163,16 @@ def _structural_sos_4vars_dihedral(
         return CyclicSum(reduced.as_expr().together(), poly.gens, dih)
 
 
-    const, factors = poly.factor_list()
-
+    # Homogeneity lets us factor with one fewer generator. Restore the
+    # powers of that generator lost on dehomogenizing.
+    last = poly.gens[-1]
+    last_power = min(m[-1] for m in coeff.rep)
+    const, factors = poly.eval(last, 1).factor_list()
     if const < 0:
         return None
+    factors = [(factor.homogenize(last), mul) for factor, mul in factors]
+    if last_power:
+        factors.append((coeff.from_rep(coeff.ring.gens[-1]).as_poly(), last_power))
 
     # Call the general dihedral solver
     factor_sols = [const]
@@ -180,12 +199,12 @@ def _structural_sos_4vars_dihedral(
 
 
 def structural_sos_4vars(
-    problem: "InequalityProblem"
+    problem: "InequalityProblem[Poly]"
 ) -> Optional["Expr"]:
     """
     Main function of structural SOS for 4-var homogeneous polynomials.
     """
-    poly: "Poly" = problem.expr
+    poly = problem.expr
 
     if len(poly.gens) != 4: # should not happen
         raise ValueError("structural_sos_4vars only supports 4-var polynomials.")

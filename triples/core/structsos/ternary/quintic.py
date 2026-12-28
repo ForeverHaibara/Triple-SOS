@@ -1,66 +1,22 @@
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List
 
-import numpy as np
-from sympy import Add, Expr, Float, Integer, Poly, Rational, Symbol, im, sqrt
+from sympy import QQ, Add, Expr, Float, Integer, Rational, Symbol, sqrt
+from sympy.polys.matrices.domainmatrix import DomainMatrix
+from sympy.polys.rootisolation import dup_isolate_real_roots_list
 
 from .cubic import structsos_cubic
-from .quartic import structsos_quartic_param
 from .quintic_symmetric import structsos_quintic_symmetric
 from .utils import align_cyclic_group
-from ..univariate import prove_univariate
-from ..utils import quadratic_weighting, rationalize_func, sum_y_exprs, zip_longest
+from ..utils import congruence_solve, quadratic_weighting, rationalize_func, sum_y_exprs
+from ....sdp import congruence
+from ....utils.polytools import dup_count_real_roots, poly_lift
 from ....utils.roots import nroots, rationalize, rationalize_bound
 
+
 if TYPE_CHECKING:
+    from sympy.polys.rings import PolyElement
+
     from ....utils.expressions import Coeff
-
-def _verify_border_nonnegative(border):
-    """Verify whether a polynomial >= 0 over R+."""
-    if border.degree() == 0:
-        return True
-    if border.LC() < 0:
-        return False
-    factor_list = border.factor_list()[1]
-    for factor, multiplicity in factor_list:
-        if multiplicity % 2 == 1:
-            if factor.degree() == 1 and factor.coeff_monomial((0,)) == 0:
-                continue
-            if factor.count_roots(0, None):
-                return False
-    return True
-
-
-def _prove_quintic_from_border(coeff: 'Coeff', border: Poly) -> Optional[List[Expr]]:
-    """
-    Let f(a,b,c) be a septic (degree-7) cyclic polynomial without a^7 term.
-    Then B(x) = f(x,1,0) / x is quintic. Assume that B(x) >= 0 (x >= 0).
-    Given such B, we find a sum-of-squares form g(a,b,c), such that
-    sum abg(a,b,c) = f(a,b,c) when c = 0. That is, the border of sum g
-    coincides with the border of f.
-
-    This is used to cancel out the border of a septic polynomial, so that
-    it remains to prove a quartic * abc.
-    """
-    if border.LC() < 0:
-        return None
-    a, b, c = coeff.gens
-    proof = prove_univariate(border, (0, None), return_type = 'list')
-    if proof is None:
-        return None
-    s_args = []
-    for multiplier, cps in proof:
-        if multiplier == 1:
-            for coeff, poly in cps:
-                bias = poly(1) # ensure f(1,1,1) = 0
-                poly = sum(v*a**i*b**(2-i) for (i,), v in poly.terms()) - bias*a*c
-                s_args.append(coeff * b * poly**2)
-        elif multiplier == border.gen:
-            for coeff, poly in cps:
-                bias = poly(1)
-                poly = sum(v*a**i*b**(2-i) for (i,), v in poly.terms()) - bias*b*c
-                s_args.append(coeff * a * poly**2)
-    return s_args # Add(*s_args)
-
 
 
 def structsos_quintic(coeff, real = True):
@@ -134,91 +90,10 @@ def _solve_sa2minusab_mul_cubic(coeff: 'Coeff', x, y, mul = 1):
 #
 #########################################################
 
-def _solve_uvxy(coeff: 'Coeff'):
-    """
-    Given quintic polynomial F(a,b,c), we can enhance it by finding maximum t such that
-    F(a,b,c) - tabcs(a^2-ab) >= 0.
-    At this maximum t, there exists nontrivial equality cases, and we assume
-    that the equality satisfies a^2-b^2+u(ab-ac)+v(bc-ab) = 0 and its cyclic permutations.
-
-    Now we represent F in the form of
-    F(a,b,c) = sum (a + cy)f(a,b,c)^2 + 2x*sum af(a,b,c)f(b,c,a).
-
-    Return u, v, x, y.
-    """
-    a, b, c = coeff.gens
-    ring = coeff.domain[a, b]
-    u, v = ring.gens
-
-    m, p, q, g, h = [coeff(_) for _ in [(5,0,0),(4,1,0),(1,4,0),(3,2,0),(2,3,0)]]
-    p, q, g, h = p/m, q/m, g/m, h/m
-    x1 = -p + q + 4*u - 2*v - 1
-    x2 = 2*(u + v - 1)
-    y1 = (2*u**2 - 4*u*v + 2*u - 2*v - 4)*x1 + 4*u**2*v - 4*u**2 + 2*u*v**2 - 4*u*v + 8*u - 2*v**3 + 6*v**2 - 4 + (g - h)*x2
-    y3 = (u**2 + 2*u - v**2 - 2*v)
-    y2 = y3 * x2
-
-    eq1p = ((-p + 2*u - 2*v)*y2 - 2*u*x1*y3 + y1)
-    eq2p = (-2*u**2 + 2*u*v + 2*u + 2)*x1*y3 + (u**2 - 2*v)*y1 + (- g + u**2 - 2*u*v + v**2 - 2)*y2
-
-    # print(latex(eq1.as_expr().subs({u:Symbol('x'), v:Symbol('y')})).replace(' ',''))
-    # print(latex(eq2.as_expr().subs({u:Symbol('x'), v:Symbol('y')})).replace(' ',''))
-    # print(eq1, '\n', eq2)
-
-    # numerical solver: unstable
-    # try:
-    #     u, v = (nsolve((eq1, eq2), (u, v), (2, 2)))
-    #  except Exception:
-    #     return None
-
-    eq1 = coeff.from_rep(eq1p).as_poly()
-    eq2 = coeff.from_rep(eq2p).as_poly()
-
-    uv = _find_quintic_uv_root(eq1, eq2)
-    if uv is None:
-        return None
-    u, v = uv
-
-    if u + v - 1 == 0 or u**2 + 2*u - v**2 - 2*v == 0:
-        return None
-
-    x = (-p + q + 4*u - 2*v - 1)/(2*(u + v - 1))
-    y = (g - h + 2*u**2*x - 4*u*v*x + 2*u*v + 2*u*x - 2*u - v**2 - 2*v*x + 2*v - 4*x + 2)/(u**2 + 2*u - v**2 - 2*v)
-    # print('u v x y =', u, v, x, y)
-
-    # z = 2*u**2*x - 2*u**2 + 2*u*v*x - 2*u*v*y + 2*u*v - 2*v**2*x
-    # print(u, v, x, y, z)
-    # if z < coeff((3,1,1)) / m - 1e-5:
-    #     return None
-    return u, v, x, y
-
-
-def _find_quintic_uv_root(eq1, eq2):
-    """Find a numerical nonnegative ``(u, v)`` candidate for ``eq1 == eq2 == 0``."""
-    v_eq = eq1.resultant(eq2)
-    roots = sorted(nroots(v_eq, method='factor', real=True, nonnegative=True))
-    for v in roots:
-        u_eq = eq1.eval(1, v)
-        for u in nroots(u_eq, method='factor', real=True, nonnegative=True):
-            if abs(u - v) <= 1e-5 or abs(u + v - 1) <= 1e-5:
-                continue
-            if abs(eq2.eval((u, v))) < 1e-3 and u * v >= 1:
-                return u, v
-    return None
-
-
 def _structsos_quintic_full(coeff: 'Coeff'):
     """
-    Try to solve quintic with nonzero a^5 coefficient by subtracting something.
-
-    Let f(a,b,c) = a^2-b^2 + u(ab-ac) + v(bc-ab) to be the quadratic form. We consider
-    F(a,b,c) = sum a(f(a,b,c) + xf(b,c,a))^2 + k*sum cf(a,b,c)^2 >= 0.
-    This is tight when uv >= 1 and u,v >= 0 because there exists nontrivial equality cases.
-
-    Expand F, we obtain
-    F(a,b,c) = sum (a + c(x^2+k))f(a,b,c)^2 + 2x*sum af(a,b,c)f(b,c,a).
-    Now we take y = x^2 + k >= x^2.
-    We solve u,v,x,y from the coefficient of a^5,a^4b,a^3b^2,a^2b^3,ab^4.
+    Try the cubic times d decomposition first, then use the zeros of the
+    centered quintic to construct a Gram representation (see _QuinticFull).
 
     Examples
     --------
@@ -246,84 +121,51 @@ def _structsos_quintic_full(coeff: 'Coeff'):
 
     => s(2a5-5a4b-7a4c+5a3b2+14a3bc+6a3c2-15a2b2c)
 
-    => s((23a-5b-c)(a-b)2(a+b-3c)2) # doctest:+SKIP
+    => s((23a-5b-c)(a-b)2(a+b-3c)2)
 
-    => s(36a5-39a4b-164a4c-122a3b2+311a3bc+253a3c2-275a2b2c) # doctest:+SKIP
+    => s(36a5-39a4b-164a4c-122a3b2+311a3bc+253a3c2-275a2b2c)
 
-    => s((a-2b)2(2a2-2ab+b2)(2a+b)-4a5+a3bc+25abc(a2-ab)) # doctest:+SKIP
+    => s((a-2b)2(2a2-2ab+b2)(2a+b)-4a5+a3bc+25abc(a2-ab))
 
-    => s(53361a5-354459a4b-107547a4c+678010a3b2+1034825a3bc-254726a3c2-1049464a2b2c) # doctest:+SKIP
+    => s(53361a5-354459a4b-107547a4c+678010a3b2+1034825a3bc-254726a3c2-1049464a2b2c)
 
-    => s(144400a5-261516a4b-1447320a4c-1613008a3b2+5235581a3bc+3966569a3c2-6024706a2b2c) # doctest:+SKIP
+    => s(144400a5-261516a4b-1447320a4c-1613008a3b2+5235581a3bc+3966569a3c2-6024706a2b2c)
 
-    => s(34105600a5-71885436a4b-328258080a4c-328208596a3b2+1188005225a3bc+862751801a3c2-1356510514a2b2c) # doctest:+SKIP
+    => s(34105600a5-71885436a4b-328258080a4c-328208596a3b2+1188005225a3bc+862751801a3c2-1356510514a2b2c)
 
-    => s(13660416a5-74323095a4b-26634720a4c+120979510a3b2+194638463a3bc-42269615a3c2-186050959a2b2c) # doctest:+SKIP
+    => s(13660416a5-74323095a4b-26634720a4c+120979510a3b2+194638463a3bc-42269615a3c2-186050959a2b2c)
+
+    => s((23a-5b-c)(a-b)2(a+b-3c)2)+sqrt(2)s(c(a2-b2-3ac+3bc)2)
+
+    => s((a-2b)2(2a2-2ab+b2)(2a+b)-4a5+a3bc+25abc(a2-ab))+sqrt(2)abcs(a2-ab)/100
     """
 
+    if coeff.domain.is_RR:
+        return None
     if coeff((5,0,0)) <= 0:
         return None
+    bias = coeff.poly111()/3
+    if bias < 0:
+        return None
 
-    a, b, c = coeff.gens
-    CyclicSum = coeff.cyclic_sum
-
-    # method 1
     solution = _solve_trivial_quintic_full(coeff)
     if solution is not None:
         return solution
-
-    if not coeff.is_rational:
+    if not (coeff.is_rational or coeff.domain.is_AlgebraicField):
         return None
 
-    # method 2
-    sol = _solve_uvxy(coeff)
-    if sol is None:
-        return None
-
-    u_, v_, x_, y_ = sol
-    if y_ >= x_**2:
-        m, p, q, g, h, z, w = [coeff(_) for _ in [(5,0,0),(4,1,0),(1,4,0),(3,2,0),(2,3,0),(3,1,1),(2,2,1)]]
-        p, q, g, h, z, w = p/m, q/m, g/m, h/m, z/m, w/m
-
-        for u, v in zip_longest(
-            rationalize_bound(u_, direction = 0), rationalize_bound(v_, direction = 0)
-        ):
-            x = (-p + q + 4*u - 2*v - 1)/(2*(u + v - 1))
-            if 2*(u + v - 1) == 0:
-                continue
-                # if -p + q + 4*u - 2*v - 1 == 0:
-                #     x = Integer(0)
-            y = x**2
-            if p + 2*(u*x-u+v) >= y:
-                _new_coeffs = {
-                    (4,1,0): (p - (-2*u*x + 2*u - 2*v + y)) * m,
-                    (1,4,0): (p - (-2*u*x + 2*u - 2*v + y)) * m,
-                    (3,2,0): (g - (-2*u**2*x + u**2*y + u**2 + 2*u*v*x - 2*u*v + 2*u*x + v**2 - 2*v*y + 2*x - 2)) * m,
-                    (2,3,0): (h - (u**2 - 2*u*v*x + 4*u*x - 2*u*y - 2*u + v**2*y - 2*v*x + 2*v - 2*x)) * m,
-                    (3,1,1): (z - (2*u**2*x - 2*u**2 + 2*u*v*x - 2*u*v*y + 2*u*v - 2*v**2*x)) * m,
-                    (2,2,1): (w - (-u**2*y - 2*u*v*x + 2*u*v*y - 4*u*x + 2*u*y + 2*u + 2*v**2*x - v**2*y - v**2 + 2*v*y + 2*x - 2*y)) * m,
-                }
-                solution = _structsos_quintic_hexagon(coeff.from_dict(_new_coeffs))
-                if solution is not None:
-                    xu, xv = x*u, x*v
-                    solution = m * CyclicSum(
-                        a*(a**2-b**2+(u-v)*a*b-u*a*c+v*b*c + x*b**2-x*c**2 + (xu-xv)*b*c - xu*b*a + xv*c*a)**2
-                    ) + solution
-                    return solution
-        return None
-
-
-    # method 3
-    # now we handle the ultimate case
-    if (isinstance(u_, Rational) and isinstance(v_, Rational)):
-        # cannot perturb -> not implemented
-        return None
-    return _solve_quintic_full_final(coeff, (u_, v_))
+    if bias:
+        coeff = coeff - coeff.from_dict(dict.fromkeys([(2,2,1), (1,2,2), (2,1,2)], bias))
+    solution = _QuinticFull(coeff).solve()
+    if solution is not None and bias:
+        a, b, c = coeff.gens
+        solution += bias*coeff.cyclic_sum(a**2*b**2*c)
+    return solution
 
 
 def _solve_trivial_quintic_full(coeff: 'Coeff'):
     """
-    Method 1: Try subtracting s(a^2-ab)s(a^3 + xa^2b + yab^2 - (x+y+1)abc)
+    Try subtracting s(a^2-ab)s(a^3 + xa^2b + yab^2 - (x+y+1)abc)
     where x, y are to be determined, so that the remaining polynomial
     falls into the hexagon case with equal coefficients of a^4b and ab^4.
 
@@ -344,7 +186,6 @@ def _solve_trivial_quintic_full(coeff: 'Coeff'):
     p, q = coeff((3,2,0)) / coeff500 - (1-x0+y0), coeff((2,3,0)) / coeff500 - (1-y0+x0)
 
     z0 = coeff((3,1,1)) / coeff500 + (4+4*(x0+y0))
-    # print(p, q, z0)
 
     if p >= 0 and q >= 0 and (4*p*q >= z0**2 or z0 >= 0):
         t0 = 0
@@ -357,7 +198,7 @@ def _solve_trivial_quintic_full(coeff: 'Coeff'):
         else:
             t0 = (-4*p*q + z0**2)**2/(8*denom)
 
-    if t0 is None: # or t0 < 0:
+    if t0 is None:
         return
 
     x_, y_ = x0 - t0, y0 - t0
@@ -381,267 +222,435 @@ def _solve_trivial_quintic_full(coeff: 'Coeff'):
     return None
 
 
-
-def _build_quintic_full_solution(coeff: 'Coeff', mul: Rational, params: List[Rational],
-        border_proof: List[Expr], mpnq: Tuple[Rational, ...]):
-    from ....utils.monomials import invarraylize
-    a, b, c = coeff.gens
-    CyclicSum, CyclicProduct = coeff.cyclic_sum, coeff.cyclic_product
-    coeff500 = coeff((5,0,0))
-    m, p, n, q = mpnq
-
-    multiplier = CyclicSum(a**2 + mul*b*c)
-    sol_main = CyclicSum(a * invarraylize(params, (a, b, c), degree=3).as_expr()**2)
-
-    border_proof_split_a, border_proof_split_b = [], []
-    for arg in border_proof: #.args:
-        if (a in arg.args) or arg == a:
-            border_proof_split_a.append(arg)
-        else:
-            border_proof_split_b.append(arg)
-    border_proof_split_a = Add(*border_proof_split_a)
-    border_proof_split_b = Add(*border_proof_split_b)
-    border_proof = CyclicSum(a*b*border_proof_split_a) + CyclicSum(a*b*border_proof_split_b)
-
-    rest = structsos_quartic_param(coeff, m, p, n, q)
-    rest += coeff.poly111() * (1 + mul) * CyclicSum(a**2*b*c)
-    rest = coeff500 * CyclicProduct(a) * rest
-    return (coeff500 * sol_main + coeff500 * border_proof + rest) / multiplier
-
-
-
-def _solve_flip_sgn_eqs(eqs, border, criterion) -> Optional[Tuple[List[float], Float]]:
+class _QuinticFull:
     """
-    Add in the constraints of sqrt(-x) * f(x) +- g(x) = 0.
-    Note that there are 2 choices of sign for each equation, we need to try
-    both of them.
+    Solve a centered cyclic quintic F with positive leading coefficient.
 
-    Return None if no solution is found. Return params of V and z otherwise.
+    First try `F = sum a*V^2 + lambda*abc*sum (a-b)^2`. Prefer a basis
+    that leaves an equal-border hexagon after completing one square in a^2.
+    If the unrestricted quadratic basis also fails, lift to
+    ```
+        (d + beta*sum ab)*F = sum a*W^2 + abc*sum T^2,
+    ```
+    where `d = sum (a^2-ab)`, V,T are quadratics and W is cubic. Each
+    cyclic sum may contain several squares. Use the zeros of F to reduce
+    the bases before matching coefficients. Match coefficients and verify
+    positive semidefiniteness in the original exact field.
     """
-    eqs = np.array(eqs, dtype = np.float64)
-    target = np.array([1] + [0]*9, dtype=eqs.dtype)
-    borderdiff = border.all_coeffs()[-2]
-    as_arr = lambda a,b,c: np.array(
-        [a**3, a**2*b, a**2*c, a*b**2, a*b*c, a*c**2, b**3, b**2*c, b*c**2, c**3])
-    as_vec_float = lambda *x: as_arr(*x).astype(np.float64).reshape((1,10))
-    as_vec_complex = lambda *x: as_arr(*x).astype(np.complex128).reshape((1,10))
+    def __init__(self, coeff: 'Coeff'):
+        self.coeff = coeff
+        self.K = coeff.domain
+        self.f = coeff.rep.monic()
+        self.uv = None
+        self.divisor = None
 
-    eqs_choices = []
-    for r in nroots(border):
-        if r.is_real:
-            if r > 0:
-                return None
-            else: # r <= 0
-                eqs_choices.append(
-                    [(sgn * float(sqrt(-r).n(15)) * as_vec_float(r,1,0) + as_vec_float(1,0,r)) for sgn in (1,-1)]
-                )
-        elif im(r) > 0:
-            # conjugate pair must have equal selection of sign and we handle them at the same time
-            # hint: to ensure the solution is real, we can add in the real and imag part of a complex equation
-            # to the real equations
-            tmp = []
-            for sgn in (1,-1):
-                eq_complex = sgn * complex(sqrt(-r).n(15)) * as_vec_complex(r,1,0) + as_vec_complex(1,0,r)
-                eq_real = np.vstack([eq_complex.real, eq_complex.imag])
-                tmp.append(eq_real)
-            eqs_choices.append(tmp)
+    def _samples(self, poly):
+        """One field element in each open sign interval, possibly with extras."""
+        # The norm over QQ may add conjugate roots, which only split intervals.
+        lifted = poly_lift(self.coeff.from_rep(poly).as_poly())
+        boxes = [box for box, _ in dup_isolate_real_roots_list(
+                    [lifted.rep.to_list()], QQ, strict=True)]
+        if not boxes:
+            yield self.K.zero
+            return
+        yield self.K.convert(boxes[0][0]-1)
+        for left, right in zip(boxes, boxes[1:]):
+            yield self.K.convert((left[1]+right[0])/2)
+        yield self.K.convert(boxes[-1][1]+1)
 
-    from itertools import product
-    for comb in product((0, 1), repeat = len(eqs_choices)):
-        # select the combination of signs
-        eqs_ = np.vstack([eqs] + [eqs_choices[i][comb[i]] for i in range(len(eqs_choices))])
-        params = np.linalg.solve(eqs_, target).tolist()
-        mul = params[6]**2 + params[2]*2 - borderdiff
-        if mul >= -1:
-            # we require mul >= -1 and det >= 0 to apply the quartic theorem
-            if criterion(mul, params):
-                # m_, p_, n_, q_ = mpnq
-                # print('Expected mpnq =', mpnq,
-                # '\nExpected det =', (3*m_*(m_+n_) - (p_**2+p_*q_+q_**2)).n(15),
-                # '\nExpected mul =', mul_)
-                return params, mul
-    return None
-
-
-def _solve_quintic_full_final(coeff: 'Coeff', uv = None):
-    """
-    Given quintic `F(a,b,c)`. We denote `B(x) = F(x,1,0) >= 0` be its border.
-    Assume `F(a,b,c) * sum(a^2 + zab) = sum a*V(a,b,c)^2 + abc*sum R(a,b,c)`.
-    We can apply the quartic theorem on R(a,b,c). Now we will illustrate how to find V and z.
-
-    Let f(x) = V(x,1,0) and g(x) = V(1,0,x). Take b = 1 and c = 0 in the identity
-    we yield `xf(x)^2 + g(x)^2 = B(x)(x^2 + zx + 1)`.
-
-    Now we take x to be the five roots of B(x), then for each root we must have
-    sqrt(-x) * f(x) pm g(x) = 0
-    Also we may assume V(1,0,0) = 1 when the leading coeff F is 1. We also require V(1,1,1) = 0
-    to cover the equality at the center. Moreover, when F has tight nontrivial equality case
-    (a0, b0, c0) and its permutations satisfying that sum (a^2-b^2+u(ab-ac)+v(bc-ab))^2 == 0,
-    we need V(a0,b0,c0) = 0 and its permutations.
-
-    Together, there are 10 equations and 10 unknowns. And we can solve for V by solving a linear system,
-    NUMERICALLY. Lastly, z is given by
-
-    `z = lim(x->0) (xf(x)^2 + g(x)^2 - B(x)) / (xB(x)) = f(0)^2 + 2g'(0) - B'(0)`
-
-
-    In most ideal cases, V and z are rational and everything is done. However, when V and z are
-    not rational, we first assume that the R(a,b,c) > 0 is strict when (a,b,c) != (1,1,1). Then
-    we can add a little more:
-
-    `F(a,b,c) * sum (a^2 + (z+dz)ab) = sum a* #V(a,b,c)^2 + sum abU(a,b,c) + abc*sum #R(a,b,c).`
-
-    Here #V is a perturbation of V. We select dz > 0 such that the border is slightly larger than
-    the original. Then U(a,b,c) is small and we use it to handle the remaining part of the border.
-    Lastly we apply quartic theorem on the perturbed #R.
-    """
-    def _extract_quartic(poly: Poly) -> Poly:
-        """Given septic polynomial F(a,b,c), return the quartic polynomial with coefficients
-        being the a^5bc, a^4b^2c, a^3b^3c, a^2b^4c, ab^5c coefficients of F."""
-        return Poly([poly.coeff_monomial((5-i,i+1,1)) for i in range(5)], a)
-
-    a, b, c = coeff.gens
-    z = c
-    # standardize
-    coeff500 = coeff((5,0,0))
-    poly = coeff.as_poly()
-    poly = poly.mul_ground(1/coeff500)
-
-    if uv is None:
-        u_, v_, __, ___ = _solve_uvxy(coeff)
-    else:
-        u_, v_ = uv
-
-    border = poly.eval(2,0).eval(1,1) # poly.subs({b:1, c:0}).as_poly(a)
-
-    criterion = lambda m,p,n,q: (m>0 and (3*m*(m+n)-p**2-p*q-q**2)>=0) \
-                                 or (m==0 and p>=0 and 4*p*q>=n**2)
-
-    # border_std = ((a*a+z*a+1).as_poly(a) * border - a**7 - 1).div(a.as_poly(a))[0]
-    # border_std_coeff5 = border_std.coeff_monomial((5,))
-    border_std = [
-        border,
-        Poly((Poly([1, 0, 1], a)*border).all_coeffs()[1:-1], a),
-    ]
-    border_std_eval = lambda z_: border_std[0]*z_ + border_std[1]
-    border_std_coeff5 = [_.coeff_monomial((5,)) for _ in border_std]
-
-    quartic_mul_a2 = _extract_quartic((a*a+b*b).as_poly(a,b,c) * poly)
-    quartic_mul_ab = _extract_quartic((a*b+b*c+c*a).as_poly(a,b,c) * poly)
-
-    def _get_quartic_remain(mul, params, return_mpnq = False):
+    def _analyze(self):
         """
-        Params is the coefficient of V, which is a length-10 vector.
-        Compute _extract_quartic(f(a,b,c) * sum(z^2 + zab) - sum a*V(a,b,c)^2).
-        When setting return_mpnq = True, return the coefficient of
-        a^5bc, a^4b^2c, a^3b^3c, a^2b^4c (denoted by m, p, n, q).
+        Write `s = a+b+c`, x = sum(a^2*c-abc)/(s*d),`, y = sum(a^2*b-abc)/(s*d)`.
+        Their closed image is `x,y >= 0`, `xy >= x^3+y^3`. Equivalently,
+        `[[x,0,y],[0,y,x],[y,x,1]]` is PSD, so every line cuts an interval.
+        For `Q = x^2-xy+y^2`, `L = U*x+V*y`, the normalized quintic satisfies
+        ```
+            F/(s^3*d) = 1 + (q-2)*x + (p-2)*y + (M+L)*Q - L*(x+y)/3.
+        ```
+        Thus on `L=t` this is a quadratic `A*w^2+B*w+C`. Once the boundary
+        has been checked, a negative minimum requires `E=4*A*C-B^2 < 0`
+        and an interior vertex. On each component of `E < 0` the vertex
+        cannot cross the boundary, nor escape to infinity inside the
+        compact region. One sample per component suffices.
         """
-        _, x1, x2, x3, x4, x5, x6, x7, x8, x9 = params
-        quartic_sub = [
-            2*x1*x2 + 2*x4 + 2*x6*x7 + 2*x8*x9,
-            2*x1*x4 + 2*x2*x3 + 2*x4*x9 + 2*x5*x8 + 2*x6*x8 + x7**2 + 2*x7,
-            2*x1*x7 + 2*x1*x9 + 2*x2*x6 + 2*x2*x8 + 2*x3*x4 + 2*x4*x5 + 2*x6*x9 + 2*x7*x8,
-            2*x1*x5 + 2*x2*x4 + 2*x3*x7 + 2*x4*x6 + 2*x7*x9 + x8**2 + 2*x8,
-            2*x1*x2 + 2*x4 + 2*x6*x7 + 2*x8*x9
-        ]
-        quartic_sub = Poly(quartic_sub, a)
-        quartic_rem = quartic_mul_a2 + quartic_mul_ab * mul - quartic_sub
-        if return_mpnq:
-            return [quartic_rem.coeff_monomial((4-i,)) for i in range(4)]
-        return quartic_rem
-    def composed_cri(mul, params):
-        mpnq = _get_quartic_remain(mul, params, return_mpnq = True)
-        return criterion(*mpnq)
-
-    # construct the linear system, which is 10*10
-    eqs = [np.array([1.] + [0] * 9), np.array([1.] * 10)]
-
-    from ....utils.roots.roots import Root
-    uvroot = Root.from_uv(u_, v_)
-    a0, b0, c0 = uvroot.root
-    as_vec = lambda a,b,c: np.array(
-        [a**3, a**2*b, a**2*c, a*b**2, a*b*c, a*c**2, b**3, b**2*c, b*c**2, c**3]).astype(float)
-    eqs.extend([as_vec(a0,b0,c0), as_vec(b0,c0,a0), as_vec(c0,a0,b0)])
-
-
-    solved_params = _solve_flip_sgn_eqs(eqs, border, composed_cri)
-    if solved_params is None:
-        return None
-    params_, mul_ = solved_params
-
-    # print(f's(a2+{mul_}ab)' + poly_get_factor_form(poly))
-    # ker = invarraylize(params_, cyc = False)
-    # print(f's(a({poly_get_factor_form(ker)})2)')
-
-    for rounding in (1, 144, 144**2, 144**3, 144**5):
-        params = [Rational(round(_ * rounding), rounding) for _ in params_[:-1]]
-        params.append(-sum(params)) # be sure that the sum is zero
-        _, x1, x2, x3, x4, x5, x6, x7, x8, x9 = params
-        border_sub = [
-            2*x1 + x9**2,
-            x1**2 + 2*x3 + 2*x5*x9,
-            2*x1*x3 + 2*x2*x9 + x5**2 + 2*x6,
-            2*x1*x6 + 2*x2*x5 + x3**2 + 2*x9,
-            x2**2 + 2*x3*x6 + 2*x5,
-            2*x2 + x6**2
-        ]
-        border_sub = Poly(border_sub, a)
-
-        # compute a rationalization of mul_
-        z_min = (-border_std_coeff5[1] + (2*x1+x9**2))/border_std_coeff5[0]
-        det_z = (border_std_eval(z) - border_sub).as_poly(a).discriminant().as_poly(z)
-        # print(border_sub, border_std)
-
-        lower_bounds = nroots(det_z, method = 'numpy', real = True)
-        lb = None
-        for lb_ in lower_bounds:
-            if lb_ >= z_min and (lb is None or lb_ < lb):
-                lb = lb_
-        else:
-            lb = max(mul_, z_min)
-        lb = Rational(round(lb * rounding + .5), rounding)
-        border_rem_tmp = border_std_eval(lb) - border_sub
-        if _verify_border_nonnegative(border_rem_tmp):
-            border_rem = border_rem_tmp
-            mul = lb
-        else:
-            mul = None
-            # for index, ((left, right), __) in enumerate(det_z.intervals()[::-1]):
-            if True:
-                (left, right), _ = det_z.intervals()[-1]
-                left, right = det_z.refine_root(left, right, eps = 1/rounding)#/24)
-                for val in (left, right):
-                    if val >= z_min:
-                        border_rem_tmp = border_std_eval(val) - border_sub
-                        # print('COUNT =', count_roots(border_rem_tmp, 0, None), 'LC =', border_rem_tmp.LC(), '\t', '(l,r) =', (left,right), 'index =', index)#border_rem_tmp.as_expr().n(5))
-                        if _verify_border_nonnegative(border_rem_tmp):
-                            border_rem = border_rem_tmp
-                            mul = val
-                            break
-                # if left < z_min:
-                #     break
-            if mul is None:
+        K, f = self.K, self.f
+        border = f.evaluate(2, K.zero).evaluate(1, K.one)
+        self.divisor = border.ring.one
+        # At a positive root of multiplicity 2e, W(t,1,0) and W(1,0,t)
+        # must both vanish to order >= e. The same holds for V.
+        for part, mult in border.sqf_list()[1]:
+            if not dup_count_real_roots(part.to_dense(), K, K.zero, None):
                 continue
+            if mult % 2:
+                return False
+            for factor, _ in part.factor_list()[1]:
+                if dup_count_real_roots(factor.to_dense(), K, K.zero, None):
+                    self.divisor *= factor**(mult//2)
 
-        quartic_rem = _get_quartic_remain(mul, params, return_mpnq = False)
-        if quartic_rem.LC() < 0:
-            continue
+        p, q, g, h, z = [f.get(m, K.zero) for m in
+            [(4,1,0), (1,4,0), (3,2,0), (2,3,0), (3,1,1)]]
+        U = g - 2*h - 2 - p + 2*q - z
+        V = h - 2*g - 2 + 2*p - q - z
+        M = h + 5 - p - 2*q + U/3
+        t = border.ring.gens[0]
+        L = t if U or V else border.ring.zero
+        if not U and not V:
+            U = K.one  # already quadratic, use x=t
+        swap = not U
+        if swap:
+            U, V, p, q = V, U, q, p
 
-        border_proof = _prove_quintic_from_border(coeff, border_rem)
-        if border_proof is None:
-            continue
-        quartic_sub2 = _extract_quartic((a*b).as_poly(a,b,c) * Add(*border_proof).as_poly(a,b,c))
-        quartic_rem -= quartic_sub2
-        mpnq = [quartic_rem.coeff_monomial((4-i,)) for i in range(4)]
+        # Substitute (x,y) = ((t-V*w)/U, w), clearing U^2.
+        A = (M + L)*(U**2 + U*V + V**2)
+        B = -(M + L)*t*(2*V + U) + (p - 2 - L/3)*U**2 - (q - 2 - L/3)*U*V
+        C = (M + L)*t**2 + (q - 2 - L/3)*t*U + U**2
+        E = 4*A*C - B**2
+        if not E:
+            return True
 
-        # print('Det =', (3*m_*(m_+n_) - (p_**2+p_*q_+q_**2)).n(15),
-        #   quartic_rem.as_expr().n(10), 'Mul =', mul.n(15), mul_)
-        if criterion(*mpnq): # and m_ > 0:
-            solution = _build_quintic_full_solution(
-                coeff, mul, params, border_proof, mpnq)
+        def vertex(r):
+            a = A.evaluate(0, r)
+            if self.coeff.wrap(a) <= 0:
+                return None
+            y = -B.evaluate(0, r)/(2*a)
+            x = (r - V*y)/U
+            if all(self.coeff.wrap(v) > 0 for v in (x, y, x*y-x**3-y**3)):
+                return (y, x) if swap else (x, y)
+
+        for r in self._samples(E):
+            if self.coeff.wrap(E.evaluate(0, r)) < 0 and vertex(r):
+                return False
+
+        # An isolated interior zero gives a repeated root of E. It lies in
+        # K: otherwise the quartic is a positive multiple of an irreducible
+        # quadratic squared, impossible since E <= 0 at the K-root of A.
+        # When L=0, E is at most quadratic.
+        for factor, _ in E.gcd(E.diff(0)).factor_list()[1]:
+            if factor.degree() == 1:
+                point = vertex(-factor.monic().get((0,), K.zero))
+                if point:
+                    x, y = point
+                    Q = x**2 - x*y + y**2
+                    self.uv = (x/Q - 1, y/Q - 1)
+                    break
+        return True
+
+    def _bases(self, lift: bool, equal_border=False):
+        """Return bases for (V, a-b) or (W, T), with the border zeros imposed."""
+        a, b, c = self.coeff.ring.gens
+        K = self.K
+        if self.uv:
+            u, v = self.uv
+            U = a**2 - b**2 + (a*b-a*c)*u + (b*c-a*b)*v
+            V = U.compose({a:b, b:c, c:a})
+            basis = [U, V]
+            if lift:
+                basis = [p*x for p in basis for x in (a,b,c)]
+            # sum U^2 = sum V^2 = -2 sum UV, since U+V+rot(V) = 0.
+            rest = [U] if lift else []
+        elif lift:
+            basis = [a**i*b**j*c**(3-i-j) - a*b*c
+                     for i in range(4) for j in range(4-i) if (i,j) != (1,1)]
+            # Rotating the quadratics leaves the cyclic sum unchanged.
+            # These three already generate the centered quartic SOS cone.
+            rest = [a**2-b**2, a*b-a*c, b*c-a*b]
+        elif equal_border:
+            # After eliminating a^2, the coefficients of b^2 and c^2
+            # are opposite. Their squares give equal a^4*b and a*b^4.
+            basis = [a**2-b**2, b**2-c**2, a*b-b*c, a*c-b*c]
+            rest = [a-b]
+        else:
+            basis = [a**2-b*c, b**2-b*c, c**2-b*c, a*b-b*c, a*c-b*c]
+            rest = [a-b]
+
+        mod = self.divisor
+        if mod.degree() > 0:
+            columns = []
+            for p in basis:
+                column = []
+                for w in (p, p.compose({a:b, b:c, c:a})):
+                    rem = w.evaluate(2, K.zero).evaluate(1, K.one).rem(mod)
+                    column.extend(rem.get((i,), K.zero) for i in range(mod.degree()))
+                columns.append(column)
+            mat = DomainMatrix(columns, (len(basis), 2*mod.degree()), K)
+            kernel = mat.transpose().nullspace().rep.to_list()
+            basis = [sum(p.mul_ground(v) for p, v in zip(basis, row) if v) for row in kernel]
+        return basis, rest
+
+    def _solve(self, lift: bool, equal_border=False):
+        """Match one coefficient per orbit, with the multiplier scale last."""
+        a, b, c = self.coeff.ring.gens
+        basis, rest = self._bases(lift, equal_border)
+        if not basis:
+            return None
+
+        # Store one triangle of each Gram block, followed by scalar blocks
+        # for beta (if lifted) and the normalization. The latter is fixed
+        # to 1 after solving the homogeneous equations.
+        columns, indices = [], []
+        n = 0
+        for factor, block in ((a, basis), (a*b*c, rest)):
+            for i, p in enumerate(block):
+                for j in range(i+1):
+                    columns.append(factor*p*block[j])
+                    indices.append((n+i, n+j))
+            n += len(block)
+        if lift:
+            columns.extend([-self.f*a*b, -self.f*(a**2-a*b)])
+        else:
+            columns.append(-self.f/3)
+        indices.extend((i,i) for i in range(n, n+1+int(lift)))
+
+        degree = 7 if lift else 5
+        rows = []
+        for i in range(degree+1):
+            for j in range(degree-i+1):
+                k = degree-i-j
+                orbit = [(i,j,k), (j,k,i), (k,i,j)]
+                if orbit[0] == max(orbit):
+                    rows.append([sum(p.get(m, self.K.zero) for m in orbit) for p in columns])
+
+        # The four-dimensional basis is cheap and often needs more steps
+        # for nearly tight inputs. Keep the unrestricted fallback bounded.
+        limit = 40 if equal_border else (32 if lift else 10)
+        for gram in self._grams(rows, indices, limit):
+            if equal_border:
+                if congruence(gram.to_Matrix()) is None:
+                    continue
+                solution = self._subtract_square(gram, basis)
+                if solution is not None:
+                    return solution
+            solution = self._solution(gram, basis, rest, lift)
             if solution is not None:
                 return solution
-    return None
+
+    def _subtract_square(self, gram: DomainMatrix, basis: List["PolyElement"]):
+        """
+        Complete the square in a^2. If e lists the a^2 coefficients of the
+        basis, `e'Ge = [a^5]F = 1`, so the first square has kernel `e'G*basis`.
+        Write it as `W = a^2-b^2 + x*(b^2-c^2) + r*(ab-bc) + s*(ac-bc)`.
+        For `p=[a^4*b]F and q=[a*b^4]F`, the residual border coefficients
+        `p-2r-x^2` and `q-2s-(x-1)^2` agree iff `x+r-s = (p-q+1)/2`.
+        Round any two of x,r,s and recover the third exactly. Accept a
+        simpler square only when the hexagon solver certifies the remainder.
+        """
+        K, coeff = self.K, self.coeff
+        rows = gram.rep.to_list()
+        e = [w.get((2,0,0), K.zero) for w in basis]
+        W = sum(w.mul_ground(sum(v*u for v, u in zip(row, e))) for row, w in zip(rows, basis))
+        m = coeff((5,0,0))
+        a, b, c = coeff.gens
+
+        if K.is_QQ and not self.divisor.degree():
+            p, q, g, h, z = [self.f.get(i, K.zero) for i in
+                [(4,1,0), (1,4,0), (3,2,0), (2,3,0), (3,1,1)]]
+            offset = (p-q+1)/2
+            x0 = -W.get((0,0,2), K.zero)
+            r0, s0 = W.get((1,1,0), K.zero), W.get((1,0,1), K.zero)
+            seen = set()
+            for d in (*range(1, 25), 32, 64, 128, 256, 512, 1024):
+                X, R, S = [self._round(v, d) for v in (x0, r0, s0)]
+                for x, s in ((X, S), (X, R+X-offset), (S-R+offset, S)):
+                    if (x, s) in seen:
+                        continue
+                    seen.add((x, s))
+                    r = s + offset - x
+                    t = p - 2*r - x**2
+                    if t <= 0:
+                        continue
+                    # Coefficients of a^3*b^2, a^2*b^3 and a^3*b*c after
+                    # subtraction. Use just the closed form for trial points.
+                    P = (g - r**2 - 2*(x-1) + 2*x*s)/t
+                    Q = (h - s**2 + 2*x - 2*(x-1)*r)/t
+                    Z = (z - 2*r*s)/t
+                    rest = _solve_quintic_hexagon_pqz(coeff, P, Q, Z, mul=m*t)
+                    if rest is not None:
+                        w = a**2-b**2 + x*(b**2-c**2) + r*(a*b-b*c) + s*(a*c-b*c)
+                        return m*coeff.cyclic_sum(a*w.together()**2) + rest
+
+        # Keep the actual Gram pivot for tight borders or if rounding failed.
+        u, v, w = coeff.ring.gens
+        term = u*W**2
+        residual = self.f - term - term.compose({u:v, v:w, w:u}) - term.compose({u:w, v:u, w:v})
+        rest = _structsos_quintic_hexagon(coeff.from_rep(residual))
+        if rest is not None:
+            return m*(coeff.cyclic_sum(a*W.as_expr().together()**2) + rest)
+
+    def _grams(self, rows, indices, limit: int):
+        """Eliminate dependent entries. Only the free coordinates need searching."""
+        K = self.K
+        n = indices[-1][0] + 1
+        shape = (len(rows), len(indices))
+
+        def matrix(entries, domain=K):
+            data = [[domain.zero]*n for _ in range(n)]
+            for (i,j), v in zip(indices, entries):
+                data[i][j] = data[j][i] = v
+            return DomainMatrix(data, (n,n), domain)
+
+        equations = [[v if i == j else 2*v for (i,j), v in zip(indices, row)] for row in rows]
+        reduced, pivots = DomainMatrix(equations, shape, K).rref()
+        if len(indices)-1 in pivots:
+            return
+        free = [j for j in range(len(indices)-1) if j not in pivots]
+        equations = reduced.rep.to_list()
+
+        def complete(values):
+            entries = [K.zero]*len(indices)
+            entries[-1] = K.one
+            for j, value in zip(free, values):
+                entries[j] = value
+            for i, row in zip(pivots, equations):
+                entries[i] = -row[-1] - sum(row[j]*entries[j] for j in free)
+            return matrix(entries)
+
+        if not free:
+            yield complete([])
+            return
+        if len(free) == 1:
+            # On a symmetric pencil the inertia is constant between rank
+            # changes. Use the last nonzero characteristic coefficient to
+            # include pencils with identically zero determinant.
+            t = self.divisor.ring.gens[0]
+            base = complete([K.zero])
+            yield base
+            direction = complete([K.one]) - base
+            pencil = [[t*v + u for u, v in zip(r, s)] for r, s in
+                      zip(base.rep.to_list(), direction.rep.to_list())]
+            charpoly = DomainMatrix(pencil, (n,n), K[t.ring.symbols]).charpoly()
+            boundary = next(p for p in reversed(charpoly) if p)
+            if boundary.degree() > 0:
+                # Singular solutions often give much shorter certificates.
+                for factor, _ in boundary.factor_list()[1]:
+                    if factor.degree() == 1:
+                        yield complete([-factor.monic().get((0,), K.zero)])
+                for r in self._samples(boundary):
+                    yield complete([r])
+            return
+
+        # Project over QQ. For algebraic fields approximate the echelon
+        # rows, preserving their pivots. Only the free entries are taken
+        # from this search; complete() enforces the original equations.
+        if K.is_QQ:
+            independent = DomainMatrix(rows, shape, K).transpose().rref()[1]
+            constraints = [matrix(rows[i]) for i in independent]
+        else:
+            def approximate(v):
+                return QQ(int(round(K.to_sympy(v)*2**32)), 2**32)
+            constraints = []
+            for row in equations[:len(pivots)]:
+                values = [v if i == j else v/2 for (i,j), v in zip(indices, row)]
+                constraints.append(matrix(map(approximate, values), QQ))
+
+        point = self._project(constraints, limit)
+        if point is None:
+            return
+        data = point.rep.to_list()
+        scale = data[-1][-1]
+        values = [data[i][j]/scale for i,j in (indices[k] for k in free)]
+        for bits in range(0, 25, 2):
+            yield complete([K.convert(self._round(v, 2**bits)) for v in values])
+        if K.is_QQ:
+            yield complete(values)
+
+    @staticmethod
+    def _round(v, scale):
+        # PythonMPQ has no __round__. Keep even very large entries exact.
+        p, q = v.numerator, v.denominator
+        return QQ((2*p*scale+q)//(2*q), scale)
+
+    def _project(self, constraints, limit):
+        """
+        Search for a positive definite Y orthogonal to the constraint span.
+        Maintain `Z > 0` in `I + span(A)`, `X = Z^-1`. Choose T in span(A) so
+        `Y = X - X*T*X` satisfies the equations exactly. If Y is not PD,
+        `B = sqrt(X)*T*sqrt(X)` is a projection of I with `tr(B) = ||B||^2`
+        between 1 and n. Thus `Z + T/(2n)` is PD and increases `det(Z)`.
+        Round the step in the span to control denominator growth. A strictly
+        feasible Y bounds `det(Z)` since `tr(Z*Y) = tr(Y)`. Cap the search for
+        singular or infeasible systems.
+        """
+        n, m = constraints[0].shape[0], len(constraints)
+
+        def positive(M):
+            decomp = congruence(M.to_Matrix())
+            return decomp is not None and all(decomp[1])
+
+        def flatten(M):
+            return [v for row in M.rep.to_list() for v in row]
+
+        def combine(A, weights):
+            flat = (weights.transpose()*A).rep.to_list()[0]
+            return DomainMatrix([flat[i:i+n] for i in range(0,n*n,n)], (n,n), QQ)
+
+        A = DomainMatrix([flatten(M) for M in constraints], (m,n*n), QQ)
+        Z = DomainMatrix.eye(n, QQ).to_dense()
+        for _ in range(limit):
+            X = Z.inv()
+            R = DomainMatrix([flatten(X*M*X) for M in constraints], (m,n*n), QQ)
+            rhs = A*DomainMatrix([flatten(X)], (1,n*n), QQ).transpose()
+            weights = (A*R.transpose()).lu_solve(rhs)
+            Y = X - combine(R, weights)
+            if positive(Y):
+                return Y
+
+            target = Z.det()*(1+QQ(1,8*n))
+            for scale in (256, 65536, 2**32):
+                for step in (8, 4, 2, 1, QQ(1,2), QQ(1,2*n)):
+                    rounded = weights.applyfunc(lambda v: self._round(v*step, scale), QQ)
+                    trial = Z + combine(A, rounded)
+                    if positive(trial) and trial.det() > target:
+                        Z = trial
+                        break
+                else:
+                    continue
+                break
+            else:
+                return None
+
+    def _solution(self, gram: DomainMatrix, basis: List["PolyElement"], rest, lift: bool):
+        coeff = self.coeff
+        data = gram.rep.to_list()
+        if lift and coeff.wrap(data[-2][-2]) < 0:
+            return None
+
+        a, b, c = coeff.gens
+        CyclicSum, CyclicProduct = coeff.cyclic_sum, coeff.cyclic_product
+
+        def squares(block, start, weight):
+            size = len(block)
+            rows = [r[start:start+size] for r in data[start:start+size]]
+            def square(row):
+                weights = row._rep.rep.to_list()[0]
+                poly = sum(p.mul_ground(v) for p, v in zip(block, weights))
+                return CyclicSum(weight*poly.as_expr().together()**2)
+            return congruence_solve(coeff.as_matrix(rows, (size,size)), square)
+
+        result = squares(basis, 0, a)
+        if result is None:
+            return None
+
+        if rest:
+            extra = squares(rest, len(basis), 1)
+            if extra is None:
+                return None
+            result += CyclicProduct(a)*extra
+        if lift:
+            beta = coeff.to_sympy(data[-2][-2])
+            result /= CyclicSum((a-b)**2)/2 + beta*CyclicSum(a*b)
+        return coeff((5,0,0))*result
+
+    def solve(self):
+        if not self._analyze():
+            return None
+        if not self.uv:
+            solution = self._solve(lift=False, equal_border=True)
+            if solution is not None:
+                return solution
+        solution = self._solve(lift=False)
+        if solution is None:
+            solution = self._solve(lift=True)
+        return solution
 
 
 #########################################################
@@ -1703,32 +1712,22 @@ def _solve_quintic_hexagon_pqz(coeff: 'Coeff', p, q, z, mul = 1):
     a, b, c = coeff.gens
     CyclicSum, CyclicProduct = coeff.cyclic_sum, coeff.cyclic_product
 
-    det = (64*p**3 - 16*p**2*q**2 + 8*p*q*z**2 + 32*p*q*z - 256*p*q \
-           + 64*q**3 - z**4 - 24*z**3 - 192*z**2 - 512*z)
-    if det >= 0:
-        w = z + 8
-        if p != q or w != p + q:
-            # Actually the case p == q will be handled in quintic_symmetric, so we ignore it here.
-            denom = (1 / (8*(2*p + 2*q + w)*(3*(p-q)**2 + (w-p-q)**2)))
-            c1, c2, c3 = [w**2-4*p*q, 4*(2*p**2-q*w), 4*(2*q**2-p*w)]
-            return Add(
-                (denom * mul) * CyclicSum(c*(c1*(a**2-b**2) + c2*(a*b-a*c) + c3*(b*c-a*b))**2),
-                (det * denom * mul) * CyclicSum(c*(a-b)**4)
-            )
-
-    if z >= -2:
-        det = -16*(p**2*q**2 + 18*p*q - 4*p**3 - 4*q**3 - 27)
-        if det >= 0 and (p != 3 or q != 3):
-            u, v = (2*p**2 - 6*q) / (9 - p*q), (2*q**2 - 6*p) / (9 - p*q)
-            t = (9 - p*q)**2 / (p + q + 3) / (3*(p - q)**2 + (6 - p - q)**2)
-
-            y = [(z + 2) * mul / 2, t * mul, (1 - t) * mul]
-            exprs = [
-                CyclicProduct(a) * CyclicSum((a-b)**2),
-                CyclicSum(c*(a**2 - b**2 + u*(a*b-a*c) + v*(b*c-a*b))**2),
-                CyclicSum(c*(a-b)**4),
-            ]
-            return sum_y_exprs(y, exprs)
+    # If z >= -2 we may also use the same decomposition at -2 and
+    # add (z+2)*abc*d. Keep the coefficients cleared even when p*q = 9.
+    for z0 in (z, -2) if z > -2 else (z,):
+        w = z0 + 8
+        denom = 8*(2*p+2*q+w)*(3*(p-q)**2 + (w-p-q)**2)
+        c1 = w**2 - 4*p*q
+        det = denom - c1**2
+        if denom <= 0 or det < 0:
+            continue
+        c2, c3 = 4*(2*p**2-q*w), 4*(2*q**2-p*w)
+        kernel = c1*(a**2-b**2) + c2*(a*b-a*c) + c3*(b*c-a*b)
+        return Add(
+            (mul/denom) * CyclicSum(c*kernel.together()**2),
+            (det*mul/denom) * CyclicSum(c*(a-b)**4),
+            ((z-z0)*mul/2) * CyclicProduct(a) * CyclicSum((a-b)**2)
+        )
 
 
 #########################################################

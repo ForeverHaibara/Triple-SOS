@@ -2,7 +2,7 @@ from typing import Tuple, Dict, Set, Union, Optional, Callable, TYPE_CHECKING
 
 from sympy import Poly, Symbol, Integer, Add
 
-from ..structsos.pivoting.bivariate import structural_sos_2vars
+from ..structsos.pivoting import structural_sos_2vars
 from ..problem import InequalityProblem
 from ..preprocess import sign_sos
 from ...utils import pqr_sym, verify_symmetry
@@ -291,11 +291,11 @@ def prove_by_pivoting(poly: Poly, nonnegative_symbols: Set[Symbol]) -> Optional[
             poly = poly.homogenize(homogenizer)
 
         ineq_constraints = {}
-        for gen in poly.gens + (homogenizer,):
-            if gen is not None and gen in nonnegative_symbols:
+        for gen in poly.gens:
+            if gen == homogenizer or gen in nonnegative_symbols:
                 ineq_constraints[gen.as_poly(*poly.gens)] = gen
                 # Thought: shall we wrap the generator as a function?
-        sol = structural_sos_2vars(poly, ineq_constraints=ineq_constraints, eq_constraints={})
+        sol = structural_sos_2vars(InequalityProblem(poly, ineq_constraints))
         if sol is not None and homogenizer is not None:
             sol = sol.xreplace({homogenizer: Integer(1)})
         return sol

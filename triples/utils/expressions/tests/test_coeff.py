@@ -1,9 +1,13 @@
 from ..coeff import Coeff
 
-from sympy import Poly, Expr, ZZ, QQ, RR, EX, E, sqrt
+from sympy import Poly, Expr, ZZ, QQ, RR, EX, E, Float, Rational, Symbol, sqrt
 from sympy.abc import a, b, c
 
 import pytest
+
+
+t = Symbol("t", real=True)
+
 
 def _get_test_cases():
     cases = []
@@ -68,3 +72,22 @@ def test_partial_order_element_operators(l, r, t, rev):
     assert isinstance(r * l, t)
     if l != 0 and ((not hasattr(l, 'is_zero')) or (not l.is_zero)):
         assert isinstance(r / l, t)
+
+
+@pytest.mark.parametrize("domain, value", [
+    (QQ, Rational(2, 3)),
+    (RR, Float(1.25)),
+    (QQ.algebraic_field(sqrt(7)), sqrt(7)),
+    (QQ.poly_ring(t), t**2 + 1),
+    (QQ.frac_field(t), 1/(t**2 + 1)),
+])
+def test_coeff_prove_arithmetic(domain, value):
+    coeff = Coeff(Poly(a, a, domain=domain), field=False)
+    for wrap in (False, True):
+        x = coeff.convert(value, wrap=wrap)
+        proof = coeff.prove(x)
+
+        # the proof should be automatically cast to Expr in arithmetic
+        assert proof*a == a*proof == value*a
+        assert coeff.prove(-x) is None
+        assert coeff.prove(coeff.convert(0, wrap=wrap))*a == 0

@@ -3,8 +3,13 @@ from typing import Union, Dict, Tuple, Optional, TYPE_CHECKING
 from sympy import QQ
 from sympy.polys.polyerrors import BasePolynomialError
 
-from .sparse  import structsos_sparse, structsos_heuristic
-from .dense_symmetric import structsos_ternary_dense_partial_symmetric
+from .sparse import structsos_cyclic_side, structsos_sparse
+from .dense_cyclic import structsos_ternary_dense_cyclic
+from .dense_symmetric import (
+    _structsos_lifted_vr, structsos_trivial_additive, structsos_liftfree_vr,
+    structsos_ternary_dense_partial_symmetric,
+)
+from .low_rank_symmetric import LOW_RANK_DEGREES, SymmetricChart, _structsos_low_rank_symmetric
 from .quadratic import structsos_quadratic, structsos_acyclic_quadratic
 from .cubic   import structsos_cubic, structsos_acyclic_cubic
 from .quartic import structsos_quartic, structsos_acyclic_quartic
@@ -13,11 +18,12 @@ from .sextic  import structsos_sextic
 from .septic  import structsos_septic
 from .octic   import structsos_octic
 from .nonic   import structsos_nonic
+from .decic_symmetric import structsos_decic_symmetric
 from .acyclic import structsos_acyclic_sparse
 
 from .acute import structsos_acute
 
-from ..nvars.linear import structsos_nvars_linear
+from ..nary.linear import structsos_nary_linear
 from ..utils import PolynomialNonpositiveError, PolynomialUnsolvableError, structsos_extract_factors
 from ...preprocess.signs import sign_sos
 from ....sdp.arithmetic import rep_matrix_from_dict, permute_matrix_rows
@@ -32,7 +38,7 @@ if TYPE_CHECKING:
 
 
 SOLVERS = {
-    1: structsos_nvars_linear,
+    1: structsos_nary_linear,
     2: structsos_quadratic,
     3: structsos_cubic,
     4: structsos_quartic,
@@ -44,7 +50,7 @@ SOLVERS = {
 }
 
 SOLVERS_ACYCLIC = {
-    1: structsos_nvars_linear,
+    1: structsos_nary_linear,
     2: structsos_acyclic_quadratic,
     3: structsos_acyclic_cubic,
     4: structsos_acyclic_quartic
@@ -117,6 +123,10 @@ def _structural_sos_3vars_cyclic(
         If 2, it demands only solutions with variables in R.
         If 1, it demands solutions with variables in R in prior.
         If 0, it demands solutions with variables in R+.
+
+        The parameter `real` is only a heuristic rather
+        than a strict enforcement. The main entry will
+        validate the final solution.
     """
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
@@ -125,17 +135,55 @@ def _structural_sos_3vars_cyclic(
     if degree % 2 == 1 and real >= 2:
         return None
 
-    solvers = [
-        structsos_sparse,
-        SOLVERS.get(degree),
-        structsos_heuristic,
-    ]
-    for solver in solvers:
-        if solver is None:
-            continue
+    if 1 <= degree <= 4:
+        return SOLVERS[degree](coeff, real=real)
+
+    solution = structsos_sparse(coeff, real=real)
+    if solution is not None:
+        return solution
+
+    solver = SOLVERS.get(degree)
+    if solver is not None:
         solution = solver(coeff, real=real)
         if solution is not None:
             return solution
+
+    if degree < 7:
+        return None
+
+    is_sym = coeff.is_symmetric()
+    if is_sym and (degree in LOW_RANK_DEGREES):
+        chart = SymmetricChart(coeff)
+        if degree == 10:
+            solution = structsos_decic_symmetric(coeff, chart=chart)
+            if solution is not None:
+                return solution
+
+        solution = _structsos_low_rank_symmetric(chart)
+        if solution is not None:
+            return solution
+
+    solution = structsos_cyclic_side(coeff, real=real)
+    if solution is not None:
+        return solution
+
+    solution = structsos_trivial_additive(coeff, real=real)
+    if solution is not None:
+        return solution
+
+    # dense
+    methods = ()
+    if is_sym and degree >= 8:
+        methods = (structsos_liftfree_vr, _structsos_lifted_vr)
+    elif (not is_sym) and degree >= 7:
+        methods = (structsos_ternary_dense_cyclic,)
+
+    for method in methods:
+        solution = method(coeff, real=real)
+        if solution is not None:
+            return solution
+
+    return None
 
 
 @structsos_extract_factors
@@ -156,6 +204,10 @@ def _structural_sos_3vars_acyclic(
         If 2, it demands only solutions with variables in R.
         If 1, it demands solutions with variables in R in prior.
         If 0, it demands solutions with variables in R+.
+
+        The parameter `real` is only a heuristic rather
+        than a strict enforcement. The main entry will
+        validate the final solution.
     """
     if not isinstance(coeff, Coeff):
         coeff = Coeff(coeff)
@@ -178,12 +230,12 @@ def _structural_sos_3vars_acyclic(
 
 
 def structural_sos_3vars(
-    problem: "InequalityProblem"
+    problem: "InequalityProblem[Poly]"
 ) -> Optional["Expr"]:
     """
     Main function of structural SOS for 3-var homogeneous polynomials.
     """
-    poly: "Poly" = problem.expr
+    poly = problem.expr
     gens = problem.gens
     ineq_constraints = problem.ineq_constraints
     eq_constraints = problem.eq_constraints

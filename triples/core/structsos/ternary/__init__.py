@@ -1,6 +1,6 @@
 from .acyclic import structsos_acyclic_sparse
 from .cubic import structsos_acyclic_cubic, structsos_cubic
-from .dense_symmetric import structsos_dense_symmetric, structsos_liftfree_vr
+from .dense_symmetric import structsos_liftfree_vr
 from .nonic import structsos_nonic
 from .octic import structsos_octic
 from .quadratic import structsos_acyclic_quadratic, structsos_quadratic
@@ -13,12 +13,10 @@ from .solver import (
     _structural_sos_3vars_cyclic,
     structural_sos_3vars,
 )
-from .sparse import structsos_heuristic, structsos_sparse
+from .sparse import structsos_sparse
 
 __all__ = [
     'structsos_sparse',
-    'structsos_heuristic',
-    'structsos_dense_symmetric',
     'structsos_liftfree_vr',
     'structsos_quadratic',
     'structsos_acyclic_quadratic',

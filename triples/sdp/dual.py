@@ -1413,19 +1413,19 @@ class SDPProblem(TransformableDual):
             >>> sdp.decompositions
             {0: (Matrix([
             [1, 1/2, 0,  1/2],
-            [0,   1, 0, -1/3],
-            [0,   0, 1,  1/2],
-            [0,   0, 0,    1]]), Matrix([
-            [   1],
-            [ 3/4],
-            [   1],
-            [5/12]]))}
+            [0,    0, 1, 1/2],
+            [0, -1/2, 0,   1],
+            [0,   1, 0,    0]]), Matrix([
+            [  1],
+            [  1],
+            [1/2],
+            [5/8]]))}
 
         We can then obtain a sum-of-squares proof via the decomposition:
 
             >>> U, D = sdp.decompositions[0]
             >>> sos = sum(coeff*p**2 for coeff, p in zip(D, U@xx)); sos
-            5*x**6/12 + 3*(-x**3/3 + x)**2/4 + (x**3/2 + x**2)**2 + (x**3/2 + x/2 + 1)**2
+            5*x**2/8 + (x**3/2 + x**2)**2 + (x**3 - x/2)**2/2 + (x**3/2 + x/2 + 1)**2
             >>> sos.expand()
             x**6 + x**5 + x**4 + x**3 + x**2 + x + 1
 

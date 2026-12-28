@@ -1,19 +1,19 @@
 from typing import TYPE_CHECKING
 
-from sympy import Add, Integer, Poly, Symbol, sign
-from sympy import MutableDenseMatrix as Matrix
+from sympy import Add, Integer
+from sympy.polys.matrices.domainmatrix import DomainMatrix
 
 # from .sextic_symmetric import _restructure_quartic_polynomial
 from .quartic import structsos_quartic_param
 from .quintic_symmetric import structsos_quintic_symmetric
 from .utils import structsos_handle_uncentered
 from ..utils import (
+    congruence_solve,
     intervals,
     quadratic_weighting,
-    rationalize_func,
     sum_y_exprs,
 )
-from ....utils.polytools import poly_sqrt
+from ....utils.polytools import poly_sqrt, coeff_wrt_drop
 
 if TYPE_CHECKING:
     from ....utils.expressions import Coeff
@@ -78,22 +78,9 @@ def _structsos_octic_symmetric_solve_quintic(coeff: 'Coeff'):
     return None
 
 
-def _poly_from_list(values, gen):
-    """Build a univariate polynomial from coefficients in descending order."""
-    return Poly.from_list(values, gen)
-
-
-def _build_quad_form3(m00, m01, m02, m22):
-    """Build the symmetric 3-by-3 matrix from parameters."""
-    return Matrix([
-        [m00, m01, m02],
-        [m01, m00, m02],
-        [m02, m02, m22],
-    ])
-
-
 def structsos_octic_symmetric(coeff, real=True):
-    if not all(coeff((i,j,k)) == coeff((j,i,k)) for (i,j,k) in ((7,1,0),(6,2,0),(5,3,0),(5,2,1),(4,3,1))):
+    if not all(coeff((i,j,k)) == coeff((j,i,k)) for (i,j,k) in (
+            (7,1,0),(6,2,0),(5,3,0),(5,2,1),(4,3,1))):
         return
 
     solution = _structsos_octic_symmetric_sqr_axis(coeff)
@@ -101,70 +88,190 @@ def structsos_octic_symmetric(coeff, real=True):
         return solution
 
     if coeff((8,0,0)) == 0 and coeff((7,1,0)) == 0:
-        if coeff((6,2,0)) == 0 and coeff((5,3,0)) == 0:
-            if coeff((4,4,0)) == 0:
-                return _structsos_octic_symmetric_solve_quintic(coeff)
-            return _structsos_octic_symmetric_hexagram(coeff)
-
-        if not coeff.is_rational:
-            return
-
-        return _structsos_octic_symmetric_hexagon(coeff)
+        solution = _structsos_octic_symmetric_hexagon(coeff)
+        if solution is not None:
+            return solution
+        if coeff.poly111() == 0:
+            return _structsos_octic_symmetric_hexagon_lift(coeff)
 
 
-def _octic_symmetric_hexagon_quad_form_solution(coeff, quad_form):
-    """Convert an octic symmetric quadratic form into a structural SOS."""
-    a, b, c = coeff.gens
-    cyclic_sum, cyclic_product = coeff.cyclic_sum, coeff.cyclic_product
-    first = (quad_form[0, 0] - quad_form[0, 1]) / 2 \
-        * cyclic_sum(a)**2 * cyclic_product((a - b)**2)
+def _simple_parameters(coeff: 'Coeff', boundaries):
+    """Try simple points first, then the sign boundaries of the PSD conditions."""
+    one = coeff.domain.one
+    yield coeff.domain.zero
+    yield one
+    yield -one
+    polys = [coeff.from_rep(p).as_poly() for p in boundaries if p.degree() > 0]
+    if polys:
+        yield from intervals(polys, coeff.domain)
 
-    def mapping(vector):
-        x, y = vector
-        if x == 1 and y == 2:
-            return cyclic_sum(a)**2 * cyclic_sum(a * (b - c)**2)**2
-        if x == 1 and y == -2:
-            return cyclic_sum(a * b * (a - b)**2)**2
-        if x == 0 and y == 1:
-            return cyclic_sum(a**2 * (b - c)**2)**2 / 4
-        p1 = a**3*b + a*b**3 - a**2*b*c - a*b**2*c
-        p2 = a**2*b**2 - a*b*c**2
-        return cyclic_sum((x*p1 + y*p2).expand().together())**2
 
-    second = quadratic_weighting(
-        coeff,
-        (quad_form[0, 0] + quad_form[0, 1]) / 2,
-        quad_form[0, 2] * 2,
-        quad_form[2, 2],
-        mapping=mapping,
+def _hexagon_residual(form, r, H, X, Y, U, scale=1):
+    """Return 4*rho and the symmetric block in the basis (P/2 + Q, -Q).
+
+    For polynomial arguments, scale clears the common squared denominator
+    of H, X, Y and U. All operations also work on ground elements.
+    """
+    rho, a, b, c = form
+    return (
+        rho*scale - 6*r*Y**2,
+        a*scale - 2*r*X**2,
+        b*scale + 2*r*X*(H - U),
+        c*scale + 8*r*H*X - 2*r*U**2,
     )
-    if second is None:
-        return None
-    return first + second
+
+
+def _hexagon_regular_kernels(coeff: 'Coeff', form, w1, w2, w4):
+    """Normalize H = 1. The remaining equation is a hyperbola or two lines."""
+    one = coeff.domain.one
+    r, z = w4/2, w2/w4
+    d = 4*one/9 - 4*z/3 - 2*w1/r
+    t = coeff.from_list([1, 0], (coeff.gens[0],)).rep
+
+    # (U - 2/3 - V)(U - 2/3 + V) = d. Store the common denominator
+    # in H so that the PSD tests are polynomial even for d != 0.
+    if d:
+        curves = [(t, (t**2 + d)/2 + 2*t/3, (d - t**2)/2)]
+    else:
+        curves = [(t.ring.one, t, t - 2*one/3), (t.ring.one, t, 2*one/3 - t)]
+
+    for H, U, V in curves:
+        X, Y = (U - z*H)/3, (V - z*H)/3
+        rho, a, b, c = _hexagon_residual(form, r, H, X, Y, U, H**2)
+        for point in _simple_parameters(coeff, [rho, a, c, a*c - b**2]):
+            den = H.evaluate(0, point)
+            if den:
+                yield r, one, X.evaluate(0, point)/den, Y.evaluate(0, point)/den, z
+
+
+def _hexagon_flat_kernels(coeff: 'Coeff', form, w1):
+    """Solve the zero-Hessian case by intersecting two intervals for X."""
+    zero, one = coeff.domain.zero, coeff.domain.one
+    rho, a, b, c = form
+    det = a*c - b**2
+    if coeff.wrap(c) < 0 or coeff.wrap(det) < 0:
+        return
+    if not w1:
+        # Any nonzero kernel would only decrease the residual blocks.
+        yield zero, zero, zero, zero, zero
+        return
+
+    # Normalize V - U = 1, put t = 1/(2r). Then Y = X + 1/3 and
+    # U = 2*w1*t - 1/2. The residual block is PSD iff
+    #     t * [[a, b], [b, c]] >= [X, U]^T [X, U].
+    # For c > 0 this gives c*t >= U^2 and
+    #     (X - b*U/c)^2 <= det * (c*t - U^2)/c^2.
+    # The alternating block gives (X + 1/3)^2 <= rho*t/3.
+    if not c:
+        # PSD forces b = U = 0, fixing t.
+        if coeff.wrap(w1) <= 0:
+            return
+        points = [one/(4*w1)]
+    else:
+        t = coeff.from_list([1, 0], (coeff.gens[0],)).rep
+        U = 2*w1*t - one/2
+        slack = c*t - U**2
+        radius1 = slack*det/c**2
+        radius2 = rho*t/3
+        # Squared radii. The intervals meet iff gap >= 0 or
+        # 4*radius1*radius2 >= gap^2, provided slack >= 0.
+        gap = radius1 + radius2 - (b*U/c + one/3)**2
+        points = _simple_parameters(coeff, [slack, gap, 4*radius1*radius2 - gap**2])
+
+    for t in points:
+        if coeff.wrap(t) <= 0:
+            continue
+        U = 2*w1*t - one/2
+        if c:
+            slack = c*t - U**2
+            if coeff.wrap(slack) < 0:
+                continue
+            center, radius1 = b*U/c, det*slack/c**2
+        else:
+            center, radius1 = zero, a*t
+        radius2 = rho*t/3
+        delta = center + one/3
+        # Try either center, otherwise equalize the two quadratic slacks.
+        # The latter point is in the intersection whenever it is nonempty.
+        if not delta or coeff.wrap(delta**2 - radius2) <= 0:
+            X = center
+        elif coeff.wrap(delta**2 - radius1) <= 0:
+            X = -one/3
+        else:
+            X = (delta**2 + radius2 - radius1)/(2*delta) - one/3
+        yield one/(2*t), zero, X, X + one/3, U - 3*X
+
+
+def _hexagon_solution(coeff: 'Coeff', kernel, residual):
+    """Complete the square in the ground field, then build the SOS expression."""
+    r, H, X, Y, Z = kernel
+    rho, m00, m01, m11 = residual
+    a, b, c = coeff.gens
+    cyclic_sum = coeff.cyclic_sum
+    to_sympy = coeff.to_sympy
+    terms = []
+    if r:
+        A, C = (X + Y)/2, (X - Y)/2
+        B = Z + 2*A - C
+        D = H - A - 2*B - 3*C
+        A, B, C, D = map(to_sympy, (A, B, C, D))
+        cubic = A*(a*b*(a+b) - c**3) + B*c**2*(a+b) + C*c*(a**2+b**2+c**2) + D*a*b*c
+        terms.append(to_sympy(r) * cyclic_sum((a-b)**2 * cubic.expand().together()**2))
+    if rho:
+        terms.append(to_sympy(rho/4) * cyclic_sum(a)**2 * coeff.cyclic_product((a-b)**2))
+
+    # Change from (P/2 + Q, -Q) back to (P, Q) for compact squares.
+    if m00:
+        y = 2*(m00 - m01)/m00
+        t11 = (m00*m11 - m01**2)/m00
+        if coeff.wrap(y) == 2:
+            square = cyclic_sum(a)**2 * cyclic_sum(a*(b-c)**2)**2
+        elif coeff.wrap(y) == -2:
+            square = cyclic_sum(a*b*(a-b)**2)**2
+        else:
+            p = a**3*b + a*b**3 - a**2*b*c - a*b**2*c
+            q = a**2*b**2 - a*b*c**2
+            square = cyclic_sum((p + to_sympy(y)*q).expand().together())**2
+        terms.append(to_sympy(m00/4) * square)
+    else:
+        # PSD already forces m01 = 0.
+        t11 = m11
+    if t11:
+        terms.append(to_sympy(t11/4) * cyclic_sum(a**2*(b-c)**2)**2)
+    return Add(*terms)
 
 
 def _structsos_octic_symmetric_hexagon_sdp(coeff: 'Coeff'):
     """
-    Solve symmetric hexagons for real numbers by subtracting r * s((a-b)^2(ab(a+b)+xc(a^2+b^2)+..)^2)
-    so that the remaining part is a quadratic form with respect to
-    s(a^3b-a^2bc), s(a^3c-a^2bc) and s(a^2b^2-a^2bc).
+    Solve symmetric octic inequalities without `a**8` and `a**7*b` terms and
+    assuming `f(1,1,1) = 0`. A symmetry-adapted SDP has block size 2, 1, 4.
+    This solver further assumes the size-4 block has rank 1.
 
-    In particular, since the polynomial is symmetric, we assume s(a^3b-a^2bc) and s(a^3c-a^2bc) are
-    equivalent and the 3*3 matrix should have the following form:
-    [[M00, M01, M02]
-     [M01, M00, M02]
-     [M02, M02, M22]]
-    Matrix being positive semidefinite requires all principal submatrix determinants >= 0.
-    We require M00 >= 0, M22 >= 0, M00^2 - M01^2 >= 0, M22*(M00+M01) - 2*M02^2 >= 0.
-    The first and the third can be reduced to M00 - M01 >= 0 and M00 + M01 >= 0.
-    The second automatically holds as long as M00 + M01 > 0 STRICTLY with the fourth.
+    Look for a single standard-representation kernel `K` with weight `r >= 0`.
+    The remaining blocks are `rho * R^2` and a quadratic form in `P`, `Q`, where
+    ```
+        R = s(a) * p(a-b)
+        P = s(a^3*b + a*b^3 - a^2*b*c - a*b^2*c)
+        Q = s(a^2*b^2 - a*b*c^2)
+        K = (a-b) * (A*(a*b*(a+b)-c^3) + B*c^2*(a+b) + C*c*(a^2+b^2+c^2) + D*a*b*c).
+    ```
+    Set `H = A+2B+3C+D`, `X = A+C`, `Y = A-C`, `Z = B+C-2A`, `U = 3X+Z`, `V = 3Y+Z`.
+    Matching coefficients in `f - r*s(K^2)` gives three equations
+    ```
+        w4 = 2*r*H^2,   w2 = 2*r*H*Z,   2*w1 = r*(4*H*X + V^2 - U^2).
+    ```
+    The other four coefficients determine the residual blocks directly.
+    A single kernel need not suffice when `w4 > 0`.
 
-    See similar methods in _structsos_sextic_full_sdp.
+    The hessian of `f` at `(a,b,c) = (1,1,1)` is exactly
+    `w4 * [[2,-1,-1],[-1,2,-1],[-1,-1,2]]`.
 
-    TODO: 1. Handle w1 == 0. 2. Handle c620 +- 2c611 == 0.
+    See also a similar algorithm at :func:`_structsos_sextic_full_sdp`.
 
     Examples
     --------
+    :: ineqs = []
+
     => (s(a2(b2-c2)2)-3/8p(a-b)2)s(a2)+s(a4(b-c)2)s(a2)/8
 
     => s(4a4b2-7a4bc+4a4c2+8a3b3-12a3b2c-12a3bc2+15a2b2c2+a4(b-c)2)s(a2-ab)
@@ -174,393 +281,48 @@ def _structsos_octic_symmetric_hexagon_sdp(coeff: 'Coeff'):
     => s(a3(bc(a+b+c)((a-2b)(a-2c)-bc)+a(a-b-c)(a-3b-3c)(b-c)2))
 
     => s(a2(a-(b+c))2((b-c)2+bc)(a-b)(a-c))
+
+    => s((a-b)2(ab(a+b)-c3+2c2(a+b))2)
+
+    => s((a-b)2(ab(a+b)-c(a2+b2+2c2)-4abc)2)
+
+    => s((a-b)2(ab(a+b)-c3+2abc)2)
+
+    => s((a-b)2(ab(a+b)+c(a2+b2)-4abc)2)+s(a2b2-abc2)2
+
+    => s((a-b)2(ab(a+b)+3c2(a+b)-c(a2+b2+2c2)-4abc)2)
+
+    => s(ab(a-b)2)2+p(a-b)2s(a)2
+
+    => s((a-b)2(ab(a+b)-c3+sqrt(2)c2(a+b))2)
     """
-    c620, c530, c440, c611, c521, c431, c422 = [
-        coeff(_) for _ in ((6,2,0),(5,3,0),(4,4,0),(6,1,1),(5,2,1),(4,3,1),(4,2,2))]
-    if (not coeff.is_rational) or c620 <= 0 or coeff.poly111() != 0:
+    m, p, n, h, q, ell, k = [
+        coeff(key) for key in ((6,2,0),(5,3,0),(4,4,0),(6,1,1),(5,2,1),(4,3,1),(4,2,2))]
+    if 2*m < abs(h) or coeff.poly111() != 0:
         return None
 
-    w1 = c521 + c611 + 2*c620
-    w2 = c431 + 2*c440 + 3*c530 - c611
-    w4 = c422 + 4*c431 + 5*c440 + 8*c521 + 12*c530 + 8*c611 + 18*c620
-    if w4 < 0:
-        # w4 = 1/2 * (df^2)/(da^2) at a = b = c = 1
+    w1 = q + h + 2*m
+    w2 = ell + 2*n + 3*p - h
+    w4 = k + 4*ell + 5*n + 8*q + 12*p + 8*h + 18*m
+    if w4 < 0 or (w4 == 0 and w2 != 0):
         return None
 
-    a, b, c = coeff.gens
-    CyclicSum = coeff.cyclic_sum
+    # Use raw domain elements for ring arithmetic and wrap only for ordering.
+    form = (2*m - h, 2*m + h, 2*m + h - p - w1, 2*m + n - 2*p - 4*w1)
+    form = tuple(map(coeff.unwrap, form))
+    w1, w2, w4 = map(coeff.unwrap, (w1, w2, w4))
+    if w4:
+        kernels = _hexagon_regular_kernels(coeff, form, w1, w2, w4)
+    else:
+        kernels = _hexagon_flat_kernels(coeff, form, w1)
 
-    def _sol_to_result(sol):
-        if sol is None:
-            return None
-        u210, u102, u201, u111, r, quad_form = sol
-        quad_form_sol = _octic_symmetric_hexagon_quad_form_solution(coeff, quad_form)
-        if r >= 0 and quad_form_sol is not None:
-            ker = (a-b)*(u102*c**2*(b+a) + u210*(a*b*(a+b)-c**3) + u201*c*(a**2+b**2+c**2) + u111*a*b*c).expand().together()
-            return r * CyclicSum(ker**2) + quad_form_sol
-
-
-    def _nondegenerated_hessian():
-        """
-        This function solves the parameters when w4 > 0 strictly.
-        Note that w4 = 1/2 * (df^2)/(da^2) at a = b = c = 1.
-        In this case, the polynomial "ker" has only one degree of freedom, and can be parametrized by
-        a single variable t.
-        We solve for t such that the symmetric matrix M is PSD.
-        """
-        t = Symbol('t')
-        _M00 = [
-            81*c620*w1**2*w2**2*w4 - w1**4*w4**2 - 15*w1**3*w2**2*w4 + w1**3*w2*w4**2 - 117*w1**2*w2**4 - 9*w1**2*w2**3*w4 - 63*w1*w2**5 + 18*w1*w2**4*w4 + w1*w2**3*w4**2 - 9*w2**6 + 6*w2**5*w4 - w2**4*w4**2,
-            -w1*(-162*c620*w1*w2**2*w4 + 4*w1**3*w4**2 + 36*w1**2*w2**2*w4 - 3*w1**2*w2*w4**2 + 45*w1*w2**4 + 9*w1*w2**3*w4 + 9*w2**5 - w2**3*w4**2),
-            -3*w1**2*(-27*c620*w2**2*w4 + 2*w1**2*w4**2 + 9*w1*w2**2*w4 - w1*w2*w4**2 + 3*w2**4),
-            -w1**3*w4*(4*w1*w4 + 6*w2**2 - w2*w4),
-            -w1**4*w4**2
-        ]
-
-        _M01 = [
-            (81*c611*w1**2*w2**2*w4 + w1**4*w4**2 + 42*w1**3*w2**2*w4 + 2*w1**3*w2*w4**2 + 198*w1**2*w2**4 - 6*w1**2*w2**2*w4**2 + 90*w1*w2**5 - 36*w1*w2**4*w4 + 2*w1*w2**3*w4**2 + 9*w2**6 - 6*w2**5*w4 + w2**4*w4**2)/2,
-            w1*(81*c611*w1*w2**2*w4 + 2*w1**3*w4**2 + 45*w1**2*w2**2*w4 + 3*w1**2*w2*w4**2 + 63*w1*w2**4 + 9*w1*w2**3*w4 - 6*w1*w2**2*w4**2 + 18*w2**5 - 9*w2**4*w4 + w2**3*w4**2),
-            3*w1**2*(27*c611*w2**2*w4 + 2*w1**2*w4**2 + 18*w1*w2**2*w4 + 2*w1*w2*w4**2 + 3*w2**4 + 6*w2**3*w4 - 2*w2**2*w4**2)/2,
-            w1**3*w4*(2*w1*w4 + 3*w2**2 + w2*w4),
-            w1**4*w4**2/2
-        ]
-
-        _M02 = [
-            (81*c530*w1**2*w2**2*w4 + 2*w1**4*w4**2 + 48*w1**3*w2**2*w4 + w1**3*w2*w4**2 + 126*w1**2*w2**4 - 6*w1**2*w2**2*w4**2 + 99*w1*w2**5 - 36*w1*w2**4*w4 + w1*w2**3*w4**2 + 18*w2**6 - 12*w2**5*w4 + 2*w2**4*w4**2)/2,
-            w1*(162*c530*w1*w2**2*w4 + 8*w1**3*w4**2 + 99*w1**2*w2**2*w4 + 3*w1**2*w2*w4**2 - 45*w1*w2**4 + 9*w1*w2**3*w4 - 12*w1*w2**2*w4**2 - 9*w2**5 + w2**3*w4**2)/2,
-            3*w1**2*(27*c530*w2**2*w4 + 4*w1**2*w4**2 + 18*w1*w2**2*w4 + w1*w2*w4**2 - 3*w2**4 + 3*w2**3*w4 - 2*w2**2*w4**2)/2,
-            w1**3*w4*(8*w1*w4 + 3*w2**2 + w2*w4)/2,
-            w1**4*w4**2
-        ]
-
-        _M22 = [
-            81*c440*w1**2*w2**2*w4 - 81*c611*w1**2*w2**2*w4 - 4*w1**4*w4**2 - 78*w1**3*w2**2*w4 - 2*w1**3*w2*w4**2 - 441*w1**2*w2**4 - 36*w1**2*w2**3*w4 + 12*w1**2*w2**2*w4**2 - 252*w1*w2**5 + 90*w1*w2**4*w4 - 2*w1*w2**3*w4**2 - 36*w2**6 + 24*w2**5*w4 - 4*w2**4*w4**2,
-            -2*w1*(-81*c440*w1*w2**2*w4 + 81*c611*w1*w2**2*w4 + 8*w1**3*w4**2 + 72*w1**2*w2**2*w4 + 3*w1**2*w2*w4**2 + 63*w1*w2**4 + 45*w1*w2**3*w4 - 12*w1*w2**2*w4**2 + 18*w2**5 - 9*w2**4*w4 + w2**3*w4**2),
-            -3*w1**2*(-27*c440*w2**2*w4 + 27*c611*w2**2*w4 + 8*w1**2*w4**2 + 18*w1*w2**2*w4 + 2*w1*w2*w4**2 + 3*w2**4 + 18*w2**3*w4 - 4*w2**2*w4**2),
-            -2*w1**3*w4*(8*w1*w4 - 6*w2**2 + w2*w4),
-            -4*w1**4*w4**2
-        ]
-
-        M00t, M01t, M02t, M22t = [_poly_from_list(_, t) for _ in (_M00, _M01, _M02, _M22)]
-        det = (M22t * (M00t + M01t) - 2*M02t**2).div((t*(t+1)).as_poly(t))[0]
-
-
-        def _is_valid(t):
-            return sign(det(t)) * sign(t) * sign(t+1) >= 0 and M00t(t) >= abs(M01t(t))
-
-        # det is a 6-degree polynomial with respect to t
-        t = rationalize_func(det.diff(), _is_valid)
-        if t is None:
-            return None
-
-        # now we have a valid t
-        if t != -1:
-            p4 = (w1*w4 + 3*w2**2 - w2*w4)*t + w1*w4
-            reg = (81*t**2*w1**2*w2**2*(t + 1)**2*w4)
-            M00t, M01t, M02t, M22t = [f(t)/reg for f in (M00t, M01t, M02t, M22t)]
-            u111_ = -(5*t**2*w1**2*w4 - 12*t**2*w1*w2**2 + 3*t**2*w1*w2*w4 - 3*t**2*w2**3 + t**2*w2**2*w4 + 10*t*w1**2*w4 - 3*t*w1*w2**2 + 3*t*w1*w2*w4 + 5*w1**2*w4)
-
-            if p4 != 0:
-                x_ = -w2/w1/(t+1)*(p4 + 9*t*w1*w2)/p4
-                r = p4**2/(162*t**2*w2**2*w4)
-                u210 = Integer(1)
-                u201 = x_ * t
-                u102 = 2 + w2/w1 + x_
-                u111 = u111_/(w1*(t + 1)*p4)
-            else:
-                x_ = -w2/w1/(t+1)*(p4 + 9*t*w1*w2)
-                r = x_**2/(162*t**2*w2**2*w4)
-                u210 = Integer(0)
-                u201 = t
-                u102 = Integer(1)
-                u111 = u111_/(-w2*(p4 + 9*t*w1*w2))
-        else:
-            # take limit t -> -1
-            x_ = -(3*w1 + w2)/(3*w1)
-            r = w1**2/(6*(3*w1 + w2))
-            M00t = -(-81*c620*w1 - 27*c620*w2 + 9*w1**2 + 3*w1*w2 + w2**2)/(27*(3*w1 + w2))
-            M01t = -(-81*c611*w1 - 27*c611*w2 + 18*w1**2 + 6*w1*w2 - w2**2)/(54*(3*w1 + w2))
-            M02t = -(-81*c530*w1 - 27*c530*w2 + 9*w1**2 + 12*w1*w2 + 4*w2**2)/(54*(3*w1 + w2))
-            M22t = (81*c440*w1 + 27*c440*w2 - 81*c611*w1 - 27*c611*w2 + 18*w1**2 - 12*w1*w2 - 7*w2**2)/(27*(3*w1 + w2))
-            u111 = -(-9*w1*w2 - 2*w2**2)/(3*w1*w2)
-
-            u210 = Integer(1)
-            u201 = x_ * t
-            u102 = 2 + w2/w1 + x_
-
-        quad_form = _build_quad_form3(M00t, M01t, M02t, M22t)
-        # print('PARAMS =', t, u102, u201, u111, r, quad_form)
-        return u210, u102, u201, u111, r, quad_form
-
-
-    def _nondegenerated_hessian_degen_w1():
-        """
-        Special case when w1 == 0. In this case, we can parametrize the problem by:
-        u201 = t
-        u102 = -(t + 1)*(3*t*w2 - t*w4 + 2*w4)/(3*t*w2 - t*w4 - w4)
-        u111 = -(3*t**2*w2 - t**2*w4 - 3*t*w2 + 3*t*w4 - 5*w4)/(3*t*w2 - t*w4 - w4)
-        r = (3*t*w2 - t*w4 - w4)**2 / (162*t**2*w4)
-        """
-        t = Symbol('t')
-        _M00 = [
-            -2*(3*w2 - w4)**2,
-            2*(3*w2 - w4)*(3*w2 + w4),
-            -18*(-9*c620*w4 + w2**2),
-            2*w4*(6*w2 - w4),
-            -2*w4**2
-        ]
-
-        _M01 = [
-            (3*w2 - w4)**2,
-            -2*(3*w2 - w4)*(6*w2 - w4),
-            3*(27*c611*w4 + 3*w2**2 + 6*w2*w4 - 2*w4**2),
-            -2*w4*(3*w2 + w4),
-            w4**2
-        ]
-
-        _M02 = [
-            2*(3*w2 - w4)**2,
-            (3*w2 - w4)*(3*w2 + w4),
-            -3*(-27*c530*w4 + 3*w2**2 - 3*w2*w4 + 2*w4**2),
-            -w4*(3*w2 + w4),
-            2*w4**2
-        ]
-
-        _M22 = [
-            -8*(3*w2 - w4)**2,
-            4*(3*w2 - w4)*(6*w2 - w4),
-            -6*(-27*c440*w4 + 27*c611*w4 + 3*w2**2 + 18*w2*w4 - 4*w4**2),
-            -4*w4*(6*w2 - w4),
-            -8*w4**2
-        ]
-
-        M00t, M01t, M02t, M22t = [_poly_from_list(_, t) for _ in (_M00, _M01, _M02, _M22)]
-        det = (M22t * (M00t + M01t) - 2*M02t**2).div((t).as_poly(t))[0]
-
-
-        def _is_valid(t):
-            return t != 0 and sign(det(t)) * sign(t) >= 0 and M00t(t) >= abs(M01t(t))
-
-        t = rationalize_func(det.diff(), _is_valid)
-        if t is None:
-            return None
-
-        u210 = Integer(1)
-        u201 = t
-        u102 = -(t + 1)*(3*t*w2 - t*w4 + 2*w4)/(3*t*w2 - t*w4 - w4)
-        u111 = -(3*t**2*w2 - t**2*w4 - 3*t*w2 + 3*t*w4 - 5*w4)/(3*t*w2 - t*w4 - w4)
-        reg = 162*t**2*w4
-        r = (3*t*w2 - t*w4 - w4)**2 / reg
-        M00t, M01t, M02t, M22t = [f(t)/reg for f in (M00t, M01t, M02t, M22t)]
-        quad_form = _build_quad_form3(M00t, M01t, M02t, M22t)
-        return u210, u102, u201, u111, r, quad_form
-
-
-
-    def _degenerated_hessian():
-        """
-        For case when w4 == 0, we also require w2 == 0. In this case the hessian of poly at (1,1,1) is zero matrix.
-        This is often attained when poly = (sextic polynomial) * s(a^2-ab), so solving the case here
-        means solving a handful of sextic inequalities.
-
-        In this case, we have two degrees of freedom on "ker": u102 and u201.
-        We require that
-        eq1 := M00 - M01 >= 0
-        eq2 := M00 + M01 >= 0
-        det := M22 * (M00 + M01) - 2*M02**2 >= 0
-        M22 >= 0
-
-        In addition, we require
-        w1 / (u201*(u102 + u201 + 1)) = -6r <= 0, where r is the coefficient of Cyclic(ker^2).
-
-        Now we change the variable that u102 = x / (-w1) - y - 1, u201 = y.
-        The constraints then converts to.
-        """
-        def _compute_params(x, y):
-            u210 = Integer(1)
-            u201 = y
-            u102 = x / (-w1) - y - 1
-
-            u111 = -2*u102 - 3*u201 - 1
-            reg = (3*u201*(u102 + u201 + 1))
-            r = -w1/(2*reg)
-
-            M00t = (3*c620*u102*u201 + 3*c620*u201**2 + 3*c620*u201 + u201**2*w1 - u201*w1 + w1)/reg
-            M01t = (3*c611*u102*u201/2 + 3*c611*u201**2/2 + 3*c611*u201/2 - u201**2*w1/2 + 2*u201*w1 - w1/2)/reg
-            M02t = (3*c530*u102*u201/2 + 3*c530*u201**2/2 + 3*c530*u201/2 + u102*u201*w1 - u102*w1/2)/reg
-            M22t = (3*c440*u102*u201 + 3*c440*u201**2 + 3*c440*u201 - 3*c611*u102*u201 - 3*c611*u201**2 - 3*c611*u201 + u102**2*w1 + 3*u201**2*w1 - 6*u201*w1)/reg
-            quad_form = _build_quad_form3(M00t, M01t, M02t, M22t)
-            if quad_form.is_positive_semidefinite:
-                return u210, u102, u201, u111, r, quad_form
-
-        y = Symbol('y')
-
-        # The following w5 = -discriminant(poly(a,1,1) / (a-1)^4) / 4
-        # so we must have w5 >= 0
-        w5 = c440*c611 + 2*c440*c620 - c521**2 - 2*c521*c530 - 4*c521*c611 - 8*c521*c620 - c530**2 - 2*c530*c611 - 4*c530*c620 - 4*c611**2 - 14*c611*c620 - 12*c620**2
-        if w5 < 0:
-            return None
-
-
-        def _strict_psd():
-            _func_z_sym = [
-                (2*c530*w1 + 4*c611*w1 + 8*c620*w1 + 2*w1**2 + 3*w5)/(2*(c611 + 2*c620)),
-                w1*(c530 - c611 - 2*c620 + w1)/(c611 + 2*c620),
-                0
-            ]
-
-            _func_z_det = [
-                w5*(12*c530*w1 + 24*c611*w1 + 48*c620*w1 + 8*w1**2 + 9*w5)/(4*(c611 + 2*c620)**2),
-                w1*w5*(3*c530 - 3*c611 - 6*c620 + w1)/(c611 + 2*c620)**2,
-                -w1**2*w5/(c611 + 2*c620)**2,
-                0,
-                0
-            ]
-            func_z_sym = _poly_from_list(_func_z_sym, y)
-            func_z_sym_lb = func_z_sym - (w1**2 / (2*c620 - c611) * (y-1)**2).as_poly(y)
-            func_z_det = _poly_from_list(_func_z_det, y)
-            _func_z_det_det = _func_z_det[1]**2 - 4*_func_z_det[0]*_func_z_det[2]
-
-            # print('RHS =', sp.latex((func_z_sym.as_expr() + sp.sqrt(func_z_det.as_expr())).subs(y,Symbol('x'))))
-            # print('LHS =', sp.latex((w1**2 / (2*c620 - c611) * (y-1)**2).subs(y,Symbol('x'))))
-
-            # Require F(y) = func_z_sym_lb + sqrt(det) >= 0
-            # Also, det >= 0 is a necessary condition
-            if _func_z_det[0] < 0 and _func_z_det_det < 0:
-                return None
-
-            def _is_valid(y):
-                u, v = func_z_sym_lb(y), func_z_det(y)
-                return y != 0 and v >= 0 and (u >= 0 or u**2 <= v)
-
-            y_ = None
-            if func_z_det.degree() == 4 and func_z_det.LC() > 0:
-                if func_z_sym_lb.LC() >= 0 or func_z_sym_lb.LC()**2 < func_z_det.LC():
-                    # func_z_sym_lb.LC() + sp.sqrt(func_z_det.LC()) > 0
-                    # let y -> oo
-                    y_ = 1
-                    for _ in range(100):
-                        if _is_valid(y_):
-                            break
-                        y_ *= 2
-                    else:
-                        y_ = None
-
-            if y_ is None:
-                func_y_diff = func_z_sym_lb.diff(y)**2 * func_z_det * 4 - func_z_det.diff(y)**2
-                y_ = rationalize_func(func_y_diff, _is_valid)
-
-            if y_ is None and func_z_det.degree() == 4:
-                # finally: check the boundary func_z_det >= 0
-                a0, b0, c0, _, __ = func_z_det.all_coeffs()
-                y_ = rationalize_func(_poly_from_list([a0, b0, c0], y), _is_valid, direction = 1)
-
-            if y_ is not None:
-                z_ = max(
-                    w1**2 * (y_ - 1)**2 / (2*c620 - c611),
-                    w1**2 * (y_ + 1)**2 / 3 / (2*c620 + c611),
-                    func_z_sym(y_)
-                )
-                x_ = z_ / y_
-                return _compute_params(x_, y_)
-
-        def _degenerated_w5():
-            """
-            When w5 == 0, there is a root on the symmetric axis of poly.
-            In this case, to ensure M22 * (M00 + M01) - 2*M02**2 >= 0,
-            the two parameters x and y must satisfy a linear constraint:
-            x = w1*(c530*y + c530 + 2*c611*y - c611 + 4*c620*y - 2*c620 + w1*y + w1)/(c611 + 2*c620)
-
-            We try to find y such that eq2 >= 0 and eq1 >= 0.
-            """
-            _eq1 = [
-                -3*w1*(c530*c611 - 2*c530*c620 + 2*c611**2 + 2*c611*w1 - 8*c620**2),
-                3*w1*(-c530*c611 + 2*c530*c620 + c611**2 + c611*w1 - 4*c620**2 + 6*c620*w1),
-                -3*w1**2*((c611 + 2*c620))
-            ]
-            _eq2 = [
-                w1*(3*c530 + 6*c611 + 12*c620 + 2*w1)/2,
-                w1*(3*c530 - 3*c611 - 6*c620 + w1)/2,
-                -w1**2/2
-            ]
-            eq1, eq2 = _poly_from_list(_eq1, y), _poly_from_list(_eq2, y)
-
-            def _is_valid(y):
-                return eq1(y) >= 0 and eq2(y) >= 0
-
-            y_ = rationalize_func((eq1 * eq2).diff(y), _is_valid)
-            if y_ is not None:
-                x_ = w1*(c530*y_ + c530 + 2*c611*y_ - c611 + 4*c620*y_ - 2*c620 + w1*y_ + w1)/(c611 + 2*c620)
-                return _compute_params(x_, y_)
-
-        def _degenerated_M00_M01():
-            """
-            The case when M00 == M01.
-            """
-            0
-
-        sol = None
-        if w5 > 0:
-            sol = _strict_psd()
-        elif w5 == 0:
-            sol = _degenerated_w5()
-
-        if sol is None:
-            sol = _degenerated_M00_M01()
-        return sol
-
-
-    def _degenerated_hessian_degen_w1():
-        """
-        Special case when w1 == w2 == w4 == 0.
-        In this case, we use u111 = -2*u102 - 1, u201 = 0, and there are two degrees of freedom: r and u102.
-
-        Note that w5 = c440*c611 + 2*c440*c620 - c530**2 - c611**2 - 2*c611*c620 >= 0,
-        because w5 = -discriminant(poly(a,1,1) / (a-1)^4) / 4.
-        """
-        w5 = c440*c611 + 2*c440*c620 - c530**2 - c611**2 - 2*c611*c620
-        if w5 < 0:
-            return None
-
-        if c611 + 2*c620 == 0:
-            # r = 0 is a must by the constraint M00 + M01 >= 0 and r >= 0.
-            r = Integer(0)
-            u111, u102, u201 = Integer(0), Integer(0), Integer(0)
-            M00t = c620
-            M01t = -c620
-            M02t = c530/2
-            M22t = c440 + 2*c620
-        elif c611 + c620 >= 0:
-            r = (2*c620 - c611)/6
-            M00t = (c611 + c620)/3
-            M01t = (c611 + c620)/3
-            M02t = 2*c530*(c611 + c620)/(3*(c611 + 2*c620))
-            M22t = (4*c530**2*(c611 + c620) + 3*w5*(c611 + 2*c620))/(3*(c611 + 2*c620)**2)
-        else:
-            r = (2*c620 + c611)/2
-            M00t = -(c611 + c620)
-            M01t = -M00t
-            M02t = Integer(0)
-            M22t = w5 / (c611 + 2*c620)
-
-        u210 = Integer(1)
-        if c611 + 2*c620 != 0:
-            u102 = -c530/(c611 + 2*c620)
-            u201 = Integer(0)
-            u111 = -2*u102 - 1
-        quad_form = _build_quad_form3(M00t, M01t, M02t, M22t)
-        return u210, u102, u201, u111, r, quad_form
-
-    if w4 > 0:
-        if w1 != 0:
-            return _sol_to_result(_nondegenerated_hessian())
-        else:
-            return _sol_to_result(_nondegenerated_hessian_degen_w1())
-    elif w4 == 0 and w2 == 0:
-        if w1 != 0:
-            return _sol_to_result(_degenerated_hessian())
-        else:
-            return _sol_to_result(_degenerated_hessian_degen_w1())
+    for kernel in kernels:
+        r, H, X, Y, Z = kernel
+        residual = _hexagon_residual(form, r, H, X, Y, 3*X + Z)
+        rho, a, b, c = residual
+        if all(coeff.wrap(v) >= 0 for v in (rho, a, c, a*c - b**2)):
+            return _hexagon_solution(coeff, kernel, residual)
+    return None
 
 
 def _structsos_octic_symmetric_hexagon(coeff: 'Coeff'):
@@ -577,6 +339,14 @@ def _structsos_octic_symmetric_hexagon(coeff: 'Coeff'):
     solution = _structsos_octic_symmetric_hexagon_sdp(coeff)
     if solution is not None:
         return solution
+
+    if c1 == 0 and c2 == 0:
+        if coeff((4,4,0)) == 0:
+            return _structsos_octic_symmetric_solve_quintic(coeff)
+        return _structsos_octic_symmetric_hexagram(coeff)
+
+    if not coeff.is_rational:
+        return None
 
     a, b, c = coeff.gens
     CyclicSum, CyclicProduct = coeff.cyclic_sum, coeff.cyclic_product
@@ -605,6 +375,8 @@ def _structsos_octic_symmetric_hexagon(coeff: 'Coeff'):
             # Case 2.
             # use xs((a-b)2((a2b+a2c+ab2-ac2+b2c-bc2)+y(ac2+bc2-2abc))2)+p(a-b)2s(za2+wab)
             # this enables nontrivial equality cases on the symmetric axis
+            if 2*c1 + c3 == 0 and c2 + c4 != 0:
+                return None
             x_ = (2*c1 + c3)/8
             y_ = -2*(2*c1 + c2 + c3 + c4)/(2*c1 + c3) if 2*c1 + c3 != 0 else Integer(0)
             z_ = (2*c1 - c3)/4
@@ -623,10 +395,205 @@ def _structsos_octic_symmetric_hexagon(coeff: 'Coeff'):
                     )
 
 
-    if coeff((6,2,0)) == 0 and coeff((5,3,0)) == 0:
-        return _structsos_octic_symmetric_hexagram(coeff)
-
     return None
+
+
+def _octic_lift_bases(coeff: "Coeff", sextics, cubics):
+    """Restrict each square by the real zeros on the symmetric axis.
+
+    Write `F(x+1,x+t,x-t) = f0(x) + f2(x)*t^2 + f4(x)*t^4 + ...`
+    This chart includes (1,0,0) at `x=0`, and `D = 4*t^2*(1-t^2)^2`.
+    All conditions at conjugate roots are imposed together by remainders.
+    """
+    K = coeff.domain
+    x, t, c = coeff.ring.gens
+    chart = [(x, x+1), (t, x+t), (c, x-t)]
+
+    def expand_axis(poly, order):
+        g = poly.compose(chart).drop(c)
+        return [coeff_wrt_drop(g, 1, i) for i in range(0, order+1, 2)]
+
+    f0, f2, f4 = expand_axis(coeff.rep, 4)
+    if not f0 or f0.degree() > 6:
+        return [], []
+
+    # x^2 divides f0. The remaining degree is at most four, hence any
+    # other repeated roots come from factors of degree at most two.
+    x = f0.ring.gens[0]
+    quotient, rem = f0.div(x**2)
+    if rem:
+        return [], []
+    divisor = roots = x
+    for g, mult in quotient.sqf_list()[1]:
+        if mult < 2:
+            continue
+        if g.degree() == 2:
+            disc = g.get((1,), K.zero)**2 - 4*g.LC*g.get((0,), K.zero)
+            if coeff.wrap(disc) < 0:
+                continue
+        divisor *= g**(mult//2)
+        roots = roots.lcm(g)
+
+    # At roots of transverse, each cubic vanishes. If the coefficient
+    # A*u^2+B*u+C of t^4 after x -> x+u*t^2 has a double root, a sextic
+    # S must also satisfy 2*A*S2-B*S0' = 0 there. Clear 2*A before
+    # reducing modulo the factor, so even multiple roots need no division.
+    transverse = roots.gcd(f2)
+    A2, B = f0.diff(0).diff(0), f2.diff(0)
+    tangent = transverse.gcd(2*A2*f4 - B**2)
+
+    # On the axis M has degree <= 2, so deg(S0) <= 1 + deg(f0)//2.
+    # The sextic basis has axis degrees 4,3,2,1,0,0 in this order.
+    sextics = sextics[3 - f0.degree()//2:]
+    if len(sextics) - divisor.degree() - tangent.degree() > 3:
+        return [], []
+
+    def reduce_basis(basis, degree):
+        columns = []
+        for poly in basis:
+            if degree == 3:
+                conditions = [(expand_axis(poly, 0)[0], transverse)]
+            else:
+                s0, s2 = expand_axis(poly, 2)
+                conditions = [(s0, divisor), (A2*s2 - B*s0.diff(0), tangent)]
+            column = []
+            for g, mod in conditions:
+                rem = g.rem(mod)
+                column.extend(rem.get((i,), K.zero) for i in range(mod.degree()))
+            columns.append(column)
+        if not columns[0]:
+            return basis
+        mat = DomainMatrix(columns, (len(basis), len(columns[0])), K)
+        kernel = mat.transpose().nullspace().rep.to_list()
+        return [sum(p.mul_ground(v) for p, v in zip(basis, row) if v).monic() for row in kernel]
+
+    return reduce_basis(sextics, 6), reduce_basis(cubics, 3)
+
+
+def _octic_lift_pencil(coeff: "Coeff", multipliers, blocks):
+    """Match coefficients in `M*f = S'QS + D*T'RT` and normalize x+y=1."""
+    K = coeff.domain
+    columns = [-m*coeff.rep for m in multipliers]
+    for factor, basis in blocks:
+        for i, p in enumerate(basis):
+            columns.extend(factor*p*q*(1 if i == j else 2) for j, q in enumerate(basis[:i+1]))
+    # One representative of each orbit of degree 12.
+    monoms = [(12-j-k, j, k) for k in range(5) for j in range(k, (12-k)//2+1)]
+    rows = [[p.get(m, K.zero) for p in columns] for m in monoms]
+    mat = DomainMatrix(rows, (len(rows), len(columns)), K)
+    space = mat.nullspace().rep.to_list()
+    if not 1 <= len(space) <= 2:
+        return
+
+    # A nonzero PSD multiplier has strictly positive trace.
+    if space[0][0] + space[0][1] == K.zero:
+        space.reverse()
+    norm = space[0][0] + space[0][1]
+    if not norm:
+        return
+    base = [v/norm for v in space[0]]
+    # Parameterize by an actual entry, independent of nullspace scaling.
+    direction = [K.zero]*len(base)
+    if len(space) == 2:
+        scale = space[1][0] + space[1][1]
+        direction = [v-scale*u for u, v in zip(base, space[1])]
+        j = next(i for i, v in enumerate(direction) if v)
+        direction = [v/direction[j] for v in direction]
+        base = [u-base[j]*v for u, v in zip(base, direction)]
+    t = coeff.from_list([1, 0], (coeff.gens[0],)).rep
+    values = iter(t*v + u for u, v in zip(base, direction))
+    x, y, z = next(values), next(values), next(values)
+    grams = []
+    boundaries = [x, y, 4*x*y-z**2]
+    for _, basis in blocks:
+        n = len(basis)
+        gram = [[None]*n for _ in range(n)]
+        for i in range(n):
+            for j in range(i+1):
+                gram[i][j] = gram[j][i] = next(values)
+        grams.append(gram)
+        if n:
+            # A real symmetric Q is PSD iff det(s*I+Q) has nonnegative
+            # coefficients. Include isolated feasible roots in the search.
+            matrix = DomainMatrix(gram, (n, n), K[t.ring.symbols])
+            boundaries.extend((-matrix).charpoly()[1:])
+
+    points = _simple_parameters(coeff, boundaries) if len(space) == 2 else (K.zero,)
+    for point in points:
+        if all(coeff.wrap(p.evaluate(0, point)) >= 0 for p in boundaries):
+            evaluated = [[[p.evaluate(0, point) for p in row]
+                            for row in gram] for gram in grams]
+            yield [p.evaluate(0, point) for p in (x, y, z)], evaluated
+
+
+def _structsos_octic_symmetric_hexagon_lift(coeff: 'Coeff'):
+    """
+    Require `f(1,1,1) = 0`.
+
+    Lift a centered symmetric octic with a zero at (1,0,0) by four degrees.
+    With `p=sum(a)`, `W=p^2-3*sum(ab)`, `V=prod(3*a-p)/2` and `D=prod((a-b)^2)`,
+    seek a certificate
+    ```
+        (x*W^2 + y*p^2*W + z*p*V)*f = sum(S_i^2) + D*sum(T_i^2)
+    ```
+    with nonnegative weights, symmetric sextics S_i and symmetric cubics T_i.
+    Use the axis zeros to reduce both bases before matching coefficients.
+    Only solve systems with at most one free parameter after normalization.
+
+    Examples
+    --------
+    :: ineqs = []
+
+    => s((a(b+c)(2a+b+c))2(a-b)(a-c))
+
+    => 4s(bc(a+b)(a+c)(a-b)(a-c)(3a+b)(3a+c))+9s(a)2p(a-b)2
+
+    => s(bc(a-b)(a-c)(a(b+c)-(b-c)2)2)
+
+    => (s(ab)(s(a)2-4s(ab))-s(a)p(a))2+48p(a)2(s(a)2-4s(ab))
+
+    => (s(ab)(s(a)2-4s(ab))-3s(a)p(a))2+108p(a)2(s(a)2-4s(ab))
+
+    => 2s(c2(a-b)2(ab+sqrt(2)(a+b-c)2)2)+(4sqrt(2)+1)(s(a)2-4s(ab))p(a-b)2
+    """
+    a, b, c = coeff.ring.gens
+    p = a+b+c
+    W = p**2 - 3*(a*b+b*c+c*a)
+    V = (3*a-p)*(3*b-p)*(3*c-p)/2
+    D = ((a-b)*(b-c)*(c-a))**2
+    sextics, cubics = _octic_lift_bases(
+        coeff, [p**4*W, p**3*V, p**2*W**2, p*W*V, W**3, V**2], [p**3, p*W, V])
+    if not sextics or len(sextics) > 3:
+        return
+    multipliers = [W**2, p**2*W, p*V]
+    blocks = [(coeff.ring.one, sextics), (D, cubics)]
+    a, b, c = coeff.gens
+    p = a + b + c
+
+    def squares(basis, gram):
+        if not basis:
+            return Integer(0)
+
+        def square(row):
+            values = row._rep.rep.to_list()[0]
+            poly = sum(g.mul_ground(v) for g, v in zip(basis, values))
+            # Keep the lexicographically largest monomial of each orbit.
+            terms = {(i,j,k): v/3 if i == j == k else v for (i,j,k), v in poly.items()
+                     if (i,j,k) == max((i,j,k), (j,k,i), (k,i,j))}
+            return coeff.cyclic_sum(coeff.from_dict(terms).as_poly().as_expr().together())**2
+
+        return congruence_solve(coeff.as_matrix(gram, (len(basis), len(basis))), square)
+
+    for (x, y, z), grams in _octic_lift_pencil(coeff, multipliers, blocks):
+        # 2*M = sum_cyc (b-c)^2 * (x*(p-3a)^2 + z*p*(p-3a) + y*p^2).
+        mul = quadratic_weighting(coeff, x, z, y, [p-3*a, p])
+        if mul is None:
+            continue
+        sym = squares(sextics, grams[0])
+        alt = squares(cubics, grams[1])
+        if sym is not None and alt is not None:
+            return 2*(sym + coeff.cyclic_product((a-b)**2)*alt) \
+                / coeff.cyclic_sum((b-c)**2 * mul.together())
 
 
 @structsos_handle_uncentered

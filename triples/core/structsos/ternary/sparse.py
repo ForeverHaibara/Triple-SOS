@@ -1,59 +1,37 @@
 from itertools import combinations, permutations
 from math import gcd
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
-from sympy import Add, Expr, Integer, Mul, Poly
-from sympy.combinatorics import CyclicGroup
+from sympy import Integer, Mul, Poly
 
-from .cubic import structsos_cubic
-from .dense_symmetric import structsos_dense_symmetric
-from .quadratic import structsos_quadratic
-from .quartic import structsos_quartic
+from ..bivariate import homogenize_sos
 from ..univariate import prove_univariate
 from ..utils import DomainExpr
 from ....utils.expressions import CyclicSum
 
 if TYPE_CHECKING:
-    from sympy import Rational
+    from sympy import Expr, Rational
 
     from ....utils.expressions import Coeff
 
-def structsos_sparse(coeff, real=1):
+def structsos_sparse(coeff: 'Coeff', real=1):
     """
     Solver to very sparse inequalities like AM-GM.
 
-    The function does not use `recursion` for minimal dependency.
-
-    This method does not present solution for a,b,c in R in prior, but in R+.
-    Inequalities of degree 2 and 4 are skipped because they might be
-    handled in R.
+    Low degrees use the same degree-specific solvers as the cyclic entry.
     """
-    a, b, c = coeff.gens
-    CyclicSum = coeff.cyclic_sum
-
     if len(coeff) > 6:
         return None
 
     degree = coeff.total_degree()
-    if degree < 5:
-        if degree == 0:
-            v = coeff((0,0,0))
-            return v if v >= 0 else None
-        elif degree == 1:
-            v = coeff((1,0,0))
-            return v * CyclicSum(a) if v >= 0 else None
-        elif degree == 2:
-            return structsos_quadratic(coeff)
-        elif degree == 3:
-            return structsos_cubic(coeff)
-        elif degree == 4:
-            # quartic should be handled by _structsos_quartic
-            # because it presents proof for real numbers
-            return structsos_quartic(coeff, real=real)
+    if degree == 0:
+        v = coeff((0,0,0))
+        return v if v >= 0 else None
+    if degree <= 4:
+        from .solver import SOLVERS
+        return SOLVERS[degree](coeff, real=real)
 
-    if len(coeff) <= 6:
-        return _structsos_sparse_amgm(coeff)
-
+    return _structsos_sparse_amgm(coeff)
 
 
 #####################################################################
@@ -114,7 +92,7 @@ class CoeffMonom:
     def area(self) -> int:
         x, y, z = self.monom
         return x**2+y**2+z**2-x*y-y*z-z*x
-    def as_monom(self, a, b, c) -> Expr:
+    def as_monom(self, a, b, c) -> "Expr":
         return a**self[0]*b**self[1]*c**self[2]
     def cycle(self) -> Tuple['CoeffMonom']:
         x, y, z = self.monom
@@ -214,7 +192,7 @@ class AMGM3(DomainExpr):
         m2expr = a**m2[0]*b**m2[1]*c**m2[2]
         return CyclicSum((sum(w*a**i*b**j*c**k for (i,j,k), w in weight.items()) - m2expr).together())
 
-    def local_ineq(self, m1, p, m2) -> Optional[Tuple[Expr, int, int]]:
+    def local_ineq(self, m1, p, m2) -> Optional[Tuple["Expr", int, int]]:
         """
         Solve CyclicSum(..*m1.as_monom(a,b,c) + ..*p.as_monom(a,b,c) + ..*m2.as_monom(a,b,c)) >= 0
         where m1, p, m2 are collinear.
@@ -424,388 +402,152 @@ def _structsos_sparse_amgm(coeff):
         return AMGM3(coeff).solve(getv(monoms[0]), monoms[0], getv(monoms[1]), monoms[1])
 
 
-#####################################################################
-#
-#                          Heuristic method
-#
-#####################################################################
-
-def _acc_dict(items: List[Tuple]) -> Dict:
-    """
-    Accumulate the coefficients in a dictionary.
-    """
-    d = {}
-    for k, v in items:
-        if k in d:
-            d[k] += v
-        else:
-            d[k] = v
-    d = {k: v for k,v in d.items() if v != 0}
-    return d
-
-def _separate_product_wrapper(recursion: Callable, coeff: 'Coeff') -> Callable:
-    """
-    A wrapper of recursion function to avoid nested CyclicProduct(a).
-    For instance, if we have CyclicProduct(a) * (CyclicProduct(a)*F(a,b,c) + G(a,b,c)),
-    we had better expand it to CyclicProduct(a**2) * F(a,b,c) + CyclicProduct(a) * G(a,b,c).
-    """
-    from ....utils.expressions import CyclicProduct
+def _fixed_exponent_polys(coeff: 'Coeff', k: int):
+    """Recover candidates for f(t, 1) in `sum_cyc a**k * f(b, c)`"""
     a = coeff.gens[0]
-    cg = CyclicGroup(len(coeff))
-    def _extract_cyclic_prod(x: Expr) -> Tuple[int, Expr]:
-        """
-        Given x, return (d, r) such that x = r * CyclicProduct(a**d).
-        """
-        if not isinstance(x, Expr) or not (x.is_Mul or x.is_Pow or isinstance(x, CyclicProduct)):
-            return 0, x
-        if isinstance(x, CyclicProduct) and x.args[1] == coeff.gens and x.args[2] == cg:
-            if x.args[0] == a:
-                return 1, Integer(1)
-            elif x.args[0].is_Pow and x.args[0].base == a:
-                return x.args[0].exp, Integer(1)
-        elif x.is_Pow:
-            d, r = _extract_cyclic_prod(x.base)
-            return d * x.exp, r**x.exp
-        elif x.is_Mul:
-            rs = []
-            d = 0
-            for arg in x.args:
-                dd, r = _extract_cyclic_prod(arg)
-                d += dd
-                rs.append(r)
-            return d, Mul(*rs)
-        return 0, x
+    K = coeff.domain.get_field()
+    # Split an orbit equally among all positions with exponent k.
+    terms = {(m[1],): K.convert(v) / m.count(k)
+             for m, v in coeff.items() if m[0] == k}
+    q = Poly.from_dict(terms, a, domain=K)
+    j = coeff.total_degree() - 2*k
+    if j < 0 or j == k:
+        yield q
+        return
 
-    def _new_recursion(x: 'Coeff', **kwargs) -> Optional[Expr]:
-        x = recursion(x, **kwargs)
-        if x is None:
-            return x
-        d, r = _extract_cyclic_prod(x)
-        if r.is_Add:
-            new_args = []
-            for arg in r.args:
-                d2, r2 = _extract_cyclic_prod(arg)
-                new_args.append(CyclicProduct(a**(d + d2), coeff.gens) * r2)
-            return Add(*new_args)
-        return x
+    # Only (k, k, j) admits two different representatives. Shifting weight
+    # between them leaves the cyclic sum unchanged, even for a missing orbit.
+    delta = Poly.from_dict({(k,): 1, (j,): -1}, a, domain=K)
+    if q(1) == 0:
+        # A nonnegative polynomial vanishing at 1 must also have q'(1) = 0.
+        yield q - delta.mul_ground(q.diff()(1) / (k-j))
+        return
 
-    return _new_recursion
+    yield q
+    weight = terms.get((k,))
+    if weight:
+        # Also try assigning the entire orbit to either representative.
+        yield q + delta.mul_ground(weight)
+        yield q - delta.mul_ground(weight)
 
 
-class Pnrms(DomainExpr):
+def _prove_side(q: Poly, degree: int, b, c, interval):
+    proof = prove_univariate(q, interval, return_type='list')
+    if proof is None:
+        return None
+    return (homogenize_sos(proof[0][1], degree, b, c)
+            + b*homogenize_sos(proof[1][1], degree-1, b, c))
+
+
+def _common_exponents(monoms):
+    monoms = iter(monoms)
+    exponents = set(next(monoms, ()))
+    for m in monoms:
+        exponents.intersection_update(m)
+        if not exponents:
+            break
+    return sorted(exponents, reverse=True)
+
+
+def structsos_cyclic_side(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
     """
-    Represent s(a^n(b^r-c^r)) * s(a^m(b^s-c^s)).
-    """
-    def coeff(self, n, r, m, s, v = 1) -> 'Coeff':
-        return self._coeff.from_dict(_acc_dict([
-            ((r + s, m + n, 0), v), ((r + s, 0, m + n), v), ((m + n, r + s, 0), v), ((m + n, 0, r + s), v),
-            ((0, r + s, m + n), v), ((0, m + n, r + s), v), ((m + r, n + s, 0), -v), ((m + r, 0, n + s), -v),
-            ((n + s, m + r, 0), -v), ((n + s, 0, m + r), -v), ((0, m + r, n + s), -v), ((0, n + s, m + r), -v),
-            ((r, m, n + s), v), ((r, n + s, m), v), ((s, n, m + r), v), ((s, m + r, n), v),
-            ((m, r, n + s), v), ((m, n + s, r), v), ((n, s, m + r), v), ((n, m + r, s), v),
-            ((m + r, s, n), v), ((m + r, n, s), v), ((n + s, r, m), v), ((n + s, m, r), v),
-            ((r, s, m + n), -v), ((r, m + n, s), -v), ((s, r, m + n), -v), ((s, m + n, r), -v),
-            ((m, n, r + s), -v), ((m, r + s, n), -v), ((n, m, r + s), -v), ((n, r + s, m), -v),
-            ((r + s, m, n), -v), ((r + s, n, m), -v), ((m + n, r, s), -v), ((m + n, s, r), -v),
-        ]))
-
-    def as_expr(self, n, r, m, s, v = 1) -> Expr:
-        a, b, c = self.gens
-        CyclicSum, CyclicProduct = self.cyclic_sum, self.cyclic_product
-
-        if n == r or m == s or r == 0 or s == 0:
-            return Integer(0)
-        sol = None
-        if n == m and r == s:
-            sol = CyclicSum(a**n * (b**r - c**r))**2
-        f1, f2 = self._half_side(n, r), self._half_side(m, s)
-        if f1 is not None and f2 is not None:
-            sol = CyclicProduct((a-b)**2) * f1 * f2
-        else:
-            sol = CyclicSum(a**n * (b**r - c**r)) * CyclicSum(a**m * (b**s - c**s))
-        return v * sol
-
-    def _half_side(self, n, r) -> Expr:
-        """
-        Return s(a^n(b^r-c^r)) / [(b-a)(c-b)(a-c)]
-        """
-        a, b, c = self.gens
-        CyclicSum, CyclicProduct = self.cyclic_sum, self.cyclic_product
-
-        if n + r <= 12:
-            RESULT = {
-                (2, 1): Integer(1),
-                (3, 1): CyclicSum(a),
-                (4, 1): CyclicSum(a**2+b*c),
-                (5, 1): CyclicProduct(a) + CyclicSum(a) * CyclicSum(a**2),
-                (6, 1): CyclicSum(a**2*(a+b)*(a+c)) + CyclicSum(a**2*b**2),
-                (7, 1): CyclicSum(a**3*(a+b)*(a+c)) + CyclicSum(a) * CyclicSum(a**2*b**2),
-                (8, 1): CyclicSum(a**2*(2*a**2+b**2+c**2)*(a+b)*(a+c))/2 + CyclicProduct(a**2+b**2)/2, # s(a2(2a2+b2+c2)(a+b)(a+c))/2+1/2(b2+c2)(a2+b2)(a2+c2)
-                (9, 1): CyclicSum(a**3*(2*a**2+b**2+c**2)*(a+b)*(a+c))/2 + CyclicSum(a) * CyclicProduct(a**2+b**2)/2, # s(a3(2a2+b2+c2)(a+b)(a+c))/2+1/2s(a)(b2+c2)(a2+b2)(a2+c2)
-                (3, 2): CyclicSum(a*b),
-                (4, 2): CyclicProduct(a+b),
-                (5, 2): CyclicSum(a*b) * CyclicSum(a**2) + CyclicSum(a**2*(b+c)**2) / 2,
-                (6, 2): CyclicProduct(a+b) * CyclicSum(a**2),
-                (7, 2): CyclicProduct(a+b) * (CyclicProduct(a) + CyclicSum(a**3)) + CyclicSum(a**3*b**3),
-                (8, 2): CyclicProduct(a+b) * CyclicSum(a**4 + b**2*c**2),
-                (4, 3): CyclicSum(a**2*(b+c)**2) / 2,
-                (5, 3): CyclicSum(a) * CyclicSum(a**2*b**2) + CyclicSum((a+b)**2) * CyclicProduct(a) / 2,
-                (6, 3): CyclicProduct(a**2+a*b+b**2),
-                (7, 3): CyclicSum(a**3*(b**2+b*c+c**2)*(a+b)*(a+c)) + 2 * CyclicSum(a) * CyclicProduct(a**2),
-                (8, 3): CyclicSum(a**4*(b**2+c**2)*(a+b)*(a+c)) + CyclicSum(a**2*b*(a+c)) * CyclicSum(a**2*c*(a+b)),
-                (5, 4): CyclicSum(a**2*b**2) * CyclicSum(a*b) + CyclicProduct(a**2),
-                (6, 4): CyclicProduct(a+b) * CyclicSum(a**2*b**2),
-                (7, 4): 2*CyclicProduct(a**2)*CyclicSum(a**2) + CyclicSum(a*b)*(CyclicSum(a**3*b**3) + CyclicSum(a**2)*CyclicSum(a**2*b**2)), # 2p(a2)s(a2)+s(ab)(s(a3b3)+s(a2)s(a2b2)),
-                (8, 4): CyclicProduct(a+b) * CyclicProduct(a**2+b**2),
-                (6, 5): CyclicSum(b**3*c**3*(a+b)*(a+c)) + CyclicSum(a**2) * CyclicProduct(a**2)
-            }
-            return RESULT.get((n, r), None)
-
-
-class Hnmr(DomainExpr):
-    """
-    Represent s(a^n*(b^m+c^m)*(a^r-b^r)*(a^r-c^r)) when n >= 0,
-    and s(b^(-n)*c^(-n)*(b^m+c^m))*(a^r-b^r)*(a^r-c^r)) when n < 0.
-
-    We require m >= 0 and r >= 0 always.
-
-    We have recursion identity:
-    H(n,m,r) = P(2r,r,n,m-r) + (a^r*b^r*c^r) * H(n-r,m-2r,r)
-
-    Also, we have inverse substituion (n,m,r) -> (m-n-r,m,r).
-    When n <= 0 or n + r >= m, we have H(n,m,r) >= 0.
-    """
-
-    def coeff(self, n, m, r, v = 1) -> 'Coeff':
-        if n >= 0:
-            coeffs = [
-                ((m, n + 2*r, 0), v), ((m, 0, n + 2*r), v), ((n + 2*r, m, 0), v), ((n + 2*r, 0, m), v),
-                ((0, m, n + 2*r), v), ((0, n + 2*r, m), v), ((m + r, n + r, 0), -v), ((m + r, 0, n + r), -v),
-                ((n + r, m + r, 0), -v), ((n + r, 0, m + r), -v), ((0, m + r, n + r), -v), ((0, n + r, m + r), -v),
-                ((r, n, m + r), v), ((r, m + r, n), v), ((n, r, m + r), v), ((n, m + r, r), v),
-                ((m + r, r, n), v), ((m + r, n, r), v), ((r, m, n + r), -v), ((r, n + r, m), -v),
-                ((m, r, n + r), -v), ((m, n + r, r), -v), ((n + r, r, m), -v), ((n + r, m, r), -v)
-            ]
-        else:
-            n = -n
-            coeffs = [
-                ((n + r, m + n + r, 0), v), ((n + r, 0, m + n + r), v), ((m + n + r, n + r, 0), v), ((m + n + r, 0, n + r), v),
-                ((0, n + r, m + n + r), v), ((0, m + n + r, n + r), v), ((n, 2*r, m + n), v), ((n, m + n, 2*r), v),
-                ((2*r, n, m + n), v), ((2*r, m + n, n), v), ((m + n, n, 2*r), v), ((m + n, 2*r, n), v),
-                ((r, n, m + n + r), -v), ((r, n + r, m + n), -v), ((r, m + n, n + r), -v), ((r, m + n + r, n), -v),
-                ((n, r, m + n + r), -v), ((n, m + n + r, r), -v), ((n + r, r, m + n), -v), ((n + r, m + n, r), -v),
-                ((m + n, r, n + r), -v), ((m + n, n + r, r), -v), ((m + n + r, r, n), -v), ((m + n + r, n, r), -v)
-            ]
-        return self._coeff.from_dict(_acc_dict(coeffs))
-
-    def as_expr(self, n, m, r, v = 1) -> Expr:
-        a, b, c = self.gens
-        CyclicSum, CyclicProduct = self.cyclic_sum, self.cyclic_product
-        coeff = self._coeff
-
-        if r == 0:
-            return Integer(0)
-        sol = None
-        if n >= 0:
-            if n == m:
-                sol = CyclicSum(a**n*b**n*(a**r-b**r)**2)
-            elif n == m - r:
-                if n >= r:
-                    sol = CyclicSum(a**(n-r)*b**(n-r)*(a**r-b**r)**2) * CyclicProduct(a**r)
-                else: # if n < r:
-                    sol = CyclicSum(c**(r-n)*(a**r-b**r)**2) * CyclicProduct(a**n)
-            elif m == 2*r and n >= r:
-                sol = Pnrms(coeff).as_expr(2*r, r, n, m - r) + CyclicProduct(a**r) * self.as_expr(n - r, m - 2*r, r)
-            elif m == r:
-                if n % r == 0 and (n // r) <= 8:
-                    RESULT = {
-                        2: CyclicSum(a*(b-c)**2*(b+c-a)**2),
-                        4: CyclicSum(a*(b-c)**2*(b+c-a)**4) + 2 * CyclicSum(a) * CyclicProduct((a-b)**2),
-                        5: CyclicSum(a*b*(a-b)**2*(a**2+b**2-c**2)**2) + CyclicProduct((a-b)**2) * CyclicSum((a-b)**2) / 2,
-                        6: CyclicSum(a*(b-c)**2*(b+c-a)**2*(b**2+c**2-a**2)**2) + CyclicProduct((a-b)**2) * (3*CyclicSum(a*(b-c)**2) + 22*CyclicProduct(a)),
-                        7: CyclicSum(a*b*(a-b)**2*(a**3 + 2*a*b*c - 2*a*c**2 + b**3 - 2*b*c**2 + c**3)**2) + CyclicProduct((a-b)**2) * (CyclicSum(a*b)*CyclicSum(a**2) + CyclicSum((a**2-b**2)**2)/2),
-                        8: CyclicSum(a*(b-c)**2*(b+c-a)**2*(b**3+c**3-a**3)**2) + CyclicProduct((a-b)**2) * (CyclicSum(a*b*(a+b))*CyclicSum(a)**2 + CyclicSum((a-b)**2) * CyclicProduct(a))
-                    }
-                    sol = RESULT.get(n // r, None)
-                    if sol is not None:
-                        sol = sol.xreplace({a:a**r, b:b**r, c:c**r})
-                elif n == 1 and r >= 2:
-                    sol = Pnrms(coeff).as_expr(r+1, 1, r, r-1) + CyclicProduct(a) * CyclicSum(c**(r-2)*(a**r-b**r)**2)
-                else:
-                    d = gcd(n, r)
-                    RESULT = {
-                        (1, 2): CyclicSum(a) * CyclicProduct((a-b)**2) + CyclicProduct(a) * CyclicSum((a-b)**2),
-                        (3, 2): CyclicProduct((a-b)**2) * (CyclicSum(a)*CyclicSum(a**2) + CyclicProduct(a+b)) + CyclicProduct(a) * CyclicSum((a**2-b**2)**2*(a+b-c)**2), # (s(a)s(a2)+p(a+b))p(a-b)2+p(a)s((a2-b2)2(a+b-c)2)
-                        (5, 2): CyclicProduct((a-b)**2) * (CyclicSum(a)**2*CyclicSum(a**3) + CyclicSum(a*b)*CyclicProduct(a+b)) + CyclicProduct(a) * CyclicSum((a**2-b**2)**2*(a**2+b**2-c**2)**2), # p(a-b)2(s(a3)s(a)2+p(a+b)s(ab))+s((a2-b2)2(a2+b2-c2)2)p(a)
-                    }
-                    sol = RESULT.get((n // d, r // d), None)
-                    if sol is not None:
-                        sol = sol.xreplace({a:a**d, b:b**d, c:c**d})
-                if sol is None:
-                    if n >= m + r:
-                        numerator = CyclicSum(a**n*(b**m+c**m)*(a**r-b**r)**2*(a**r-c**r)**2) + Pnrms(coeff).as_expr(2*r, r, n, m + r)
-                        denominator = CyclicSum((a**r - b**r)**2) / 2
-                        sol = numerator / denominator
-                    else:
-                        if n >= r:
-                            numerator = CyclicSum(a**(n-r)*(b**m+c**m)*(a**r-b**r)**2*(a**r-c**r)**2) * CyclicProduct(a**r)
-                        else:
-                            numerator = CyclicSum(b**(r-n)*c**(r-n)*(b**m+c**m)*(a**r-b**r)**2*(a**r-c**r)**2) * CyclicProduct(a**n)
-                        numerator += Pnrms(coeff).as_expr(2*r, r, n + m + r, m + r)
-                        denominator = CyclicSum(a**(2*r)*(b**r - c**r)**2) / 2
-                        sol = numerator / denominator
-            if sol is None:
-                sol = CyclicSum(a**n*(b**m+c**m)*(a**r-b**r)*(a**r-c**r))
-        else:
-            n = -n
-            if n == r:
-                sol = CyclicSum(c**(m+2*r)*(a**r-b**r)**2)
-            if sol is None:
-                sol = CyclicSum(b**n*c**n*(b**m+c**m)*(a**r-b**r)*(a**r-c**r))
-        return v * sol
-
-
-
-def structsos_heuristic(coeff: 'Coeff', real=True):
-    """
-    Solve high-degree but sparse inequalities by heuristic method.
-    It subtracts some structures from the inequality and calls
-    the recursion function to solve the problem.
-
-    WARNING: Only call this function when degree > 6. And make sure that
-    coeff.clear_zero() to remove zero terms on the border.
+    Prove a cyclic form as `sum_cyc a**k * f(b, c)` for a common exponent k.
+    Each monomial must contain k, which leaves at most three candidates.
+    For centred forms also try a common exponent just in the alternating
+    part, leaving a symmetric remainder to prove separately.
 
     Examples
-    -------
-    s(ab(a-b)2(a4-3a3b+2a2b2+3b4))
+    --------
+    => s(ab(a-b)2(a4-3a3b+2a2b2+3b4))
 
-    s(c8(a-b)2(a4-3a3b+2a2b2+3b4))
+    => s(a3b2c(b-c)2(b2-bc+2c2)2)+s(a5(b-c))2
+
+    :: ineqs = []
+
+    => s(c8(a-b)2(a4-3a3b+2a2b2+3b4))
+
+    => s(a2(b3-2c3)2)
+
+    => s(a2(b-c)2(b2+2c2)2)
+
+    => s((a-b)2(a3+2b3)2)
+
+    => s(a6(b+2c)2)
+
+    => s(a2((b3-2b2c)2+c6))
+
+    => s(a2(b3-(1+sqrt(2))b2c+sqrt(2)c3)2)
     """
-    degree = coeff.total_degree()
-    # assert degree > 6, "Degree must be greater than 6 in heuristic method."
-    if degree <= 6:
-        return None
-    if True:
-        solution = structsos_dense_symmetric(coeff, real = real)
-        if solution is not None:
-            return solution
+    exponents = _common_exponents(coeff.keys())
+    a, b, c = coeff.gens
+    d = coeff.total_degree()
+    # Prefer lower-degree univariate problems within each domain.
+    for whole in (True, False):
+        if whole and (not real or d % 2):
+            continue
+        if not whole and real >= 2:
+            break
+        interval = (None, None) if whole else (0, None)
+        for k in exponents:
+            if whole and k % 2:
+                continue
+            for q in _fixed_exponent_polys(coeff, k):
+                side = _prove_side(q, d-k, b, c, interval)
+                if side is not None:
+                    return coeff.cyclic_sum(a**k * side)
 
+    if real < 2 and not coeff.domain.is_Composite:
+        return _cyclic_side_with_remainder(coeff, real)
+
+
+def _cyclic_side_with_remainder(coeff: 'Coeff', real: int = 1) -> Optional["Expr"]:
+    """Try `F = sum_cyc a^k (b-c)^2 h(b,c) + R` with symmetric R."""
+    from .dense_cyclic import _subtract_square
+    from .dense_symmetric import sym_axis
     from .solver import _structural_sos_3vars_cyclic
-    recursion = _structural_sos_3vars_cyclic
-    recursion = _separate_product_wrapper(recursion, coeff)
 
-    if coeff((degree, 0, 0)):
-        # not implemented
-        return None
-
-    monoms = coeff.terms() # this is sorted
-    if monoms[0][1] < 0 or monoms[-1][1] < 0 or monoms[-1][0][0] != 0:
+    # Missing reflected terms have the same exponents as their partners.
+    exponents = _common_exponents((i, j, k) for (i, j, k), v in coeff.items()
+                                  if v != coeff.rep.get((i, k, j), 0))
+    if not exponents:
         return None
 
     a, b, c = coeff.gens
-    CyclicSum = coeff.cyclic_sum
-
-    border1, border2 = [], []
-    for (i,j,k), v in monoms[::-1]:
-        if i != 0:
-            break
-        if v != 0:
-            border1.append((j, v))
-    border1 = border1[::-1]
-    i0 = monoms[0][0][0]
-    for (i,j,k), v in monoms:
-        if i != i0:
-            break
-        if v != 0:
-            border2.append((j, v))
-
-    if len(border1) == 1 and border1[0][0] * 2 == degree:
+    d = coeff.total_degree()
+    K = coeff.domain.get_field()
+    square = Poly((a-1)**2, a, domain=K)
+    q, rest = sym_axis(coeff, d).div(square)
+    if not rest.is_zero or q.is_zero:
         return None
-
-    # print('Coeff =' , coeff.as_poly())
-    # print('Border1 =', border1)
-    # print('Border2 =', border2)
-
-    for border in (border1, border2):
-        if len(border) * 3 == len(coeff):
-            # all coefficients are on the border
-            border_poly = Poly.from_dict(dict(border), gens = (a,))
-            border_proof = prove_univariate(border_poly, (0, None), return_type='expr')
-            if border_proof is not None:
-                if border is border1:
-                    border_proof = border_proof.xreplace({a: c}).xreplace({c: a / b}).together() * b**degree
-                else:
-                    border_proof = border_proof.xreplace({a: b / c}).together() * a**i0 * c**(degree - i0)
-                border_proof = CyclicSum(border_proof)
-            return border_proof
-
-    c0 = border1[0][1]
-    c0_ = border1[-1][1]
-    if c0 < 0 or c0_ < 0:
-        return None
-    if border1[0][0] + border1[-1][0] == degree and c0 == c0_ and i0 == border1[0][0]:
-        if len(border1) <= 4 and len(border2) <= 4:
-            # symmetric hexagon
-            gap11, gap12, gap21, gap22 = -1, -1, -1, -1
-            if len(border1) >= 3 and border1[1][0] + border1[-2][0] == degree:
-                gap11 = border1[0][0] - border1[1][0]
-                gap12 = border1[0][0] - border1[-2][0]
-            elif len(border1) <= 2:
-                gap11 = 0
-                gap12 = 0
-
-            if len(border2) >= 3 and border2[1][0] + border2[-2][0] == degree - i0:
-                gap21 = border2[0][0] - border2[1][0]
-                gap22 = border2[0][0] - border2[-2][0]
-            elif len(border2) <= 2:
-                gap21 = 0
-                gap22 = 0
-
-            # print('Symmetric Hexagon Gap =', (gap11, gap12, gap21, gap22))
-            if gap11 != -1 and gap21 != -1:
-                if gap11 != 0 and gap21 != 0:
-                    r_, s_ = gap21, gap22
-                    for n_, m_ in ((r_ + gap11, s_ + gap12), (r_ + gap12, s_ + gap11)):
-                        # print('>> s(a%d(b%d-c%d))s(a%d(b%d-c%d))' % (n_, r_, r_, m_, s_, s_))
-
-                        solution = recursion(coeff - Pnrms(coeff).coeff(n_, r_, m_, s_, c0), real = False)
-                        if solution is not None:
-                            return solution + Pnrms(coeff).as_expr(n_, r_, m_, s_, c0)
-                elif gap11 != 0 and gap21 == 0:
-                    for r_ in (gap11, gap12):
-                        n_ = border1[0][0] - 2*r_
-                        m_ = degree - border1[0][0]
-                        if n_ >= 0 and m_ >= 0 and m_ <= n_ + r_:
-                            # print('>> s(a%d(b%d+c%d)(a%d-b%d)(a%d-c%d))' % (n_, m_, m_, r_, r_, r_, r_))
-
-                            solution = recursion(coeff - Hnmr(coeff).coeff(n_, m_, r_, c0 if m_ else c0/2), real = False)
-                            if solution is not None:
-                                return solution + Hnmr(coeff).as_expr(n_, m_, r_, c0 if m_ else c0/2)
-
-                        if m_ > r_ and n_ + r_ > m_:
-                            # print('>> s(a%d(b%d-c%d))s(a%d(b%d-c%d))' % (2*r_, r_, r_, n_, m_-r_, m_-r_))
-
-                            solution = recursion(coeff - Pnrms(coeff).coeff(2*r_, r_, n_, m_-r_, c0), real = False)
-                            if solution is not None:
-                                return solution + Pnrms(coeff).as_expr(2*r_, r_, n_, m_-r_, c0)
-
-                elif gap11 == 0 and gap21 != 0:
-                    for r_ in (gap21, gap22):
-                        n_ = degree - border1[0][0] - r_
-                        m_ = 2 * border1[0][0] - degree
-                        if n_ >= 0 and m_ >= 0:
-                            # print('>> s(b%dc%d(b%d+c%d)(a%d-b%d)(a%d-c%d))' % (n_, n_, m_, m_, r_, r_, r_, r_))
-
-                            solution = recursion(coeff - Hnmr(coeff).coeff(-n_, m_, r_, c0 if m_ else c0/2), real = False)
-                            if solution is not None:
-                                return solution + Hnmr(coeff).as_expr(-n_, m_, r_, c0 if m_ else c0/2)
-
-                        # if m_ >= r_:
-                        #     print('>> s(a%d(b%d-c%d))s(a%d(b%d-c%d))' % (2*r_, r_, r_, n_, m_-r_, m_-r_))
-
-                        #     solution = recursion(coeff - Pnrms(coeff).coeff(2*r_, r_, n_, m_-r_, c0), real = False)
-                        #     if solution is not None:
-                        #         return solution + Pnrms(coeff).coeff(2*r_, r_, n_, m_-r_, c0)
-
-
+    delta = coeff - coeff.from_dict({(i, k, j): v for (i, j, k), v in coeff.items()})
+    for k in exponents:
+        # F - F(a,c,b) determines g(t) = h(t,1) - h(1,t). The same
+        # derivative correction handles repeated exponents as in the direct case.
+        n = d-k-2
+        if n < 1:
+            continue
+        g, rest = next(_fixed_exponent_polys(delta, k)).div(square)
+        if not rest.is_zero:
+            continue
+        # On the axis q >= h(t,1) + h(1,t) >= |g(t)| for t >= 0.
+        if any(coeff.wrap(q.rep.eval(t)) < abs(coeff.wrap(g.rep.eval(t)))
+               for t in (K.zero, K.one/2, K(2), K.one/4, K(4), K.one/10, K(10))):
+            continue
+        # Guess the palindromic sum by pairing coefficients of q. This is
+        # only a candidate: both h and the remainder still need a proof.
+        axis = [coeff.wrap(q.rep.nth(i)) for i in range(n+1)]
+        h = [(coeff.unwrap(min(axis[i], axis[n-i])) + g.rep.nth(i))/2 for i in range(n+1)]
+        side = _prove_side(Poly.from_list(h[::-1], a, domain=K), n, b, c, (0, None))
+        if side is None:
+            continue
+        rem = dict(coeff.items())
+        for i, v in enumerate(h):
+            if v:
+                _subtract_square(rem, (i, n-i, k), v)
+        remainder = coeff.from_dict(rem)
+        if not remainder.is_symmetric():
+            continue
+        sol = _structural_sos_3vars_cyclic(remainder, real=real) if remainder else 0
+        if sol is not None:
+            return coeff.cyclic_sum(a**k * (b-c)**2 * side) + sol
     return None

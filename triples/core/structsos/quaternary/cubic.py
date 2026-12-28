@@ -97,8 +97,9 @@ def _quaternary_cubic_partial_symmetric(coeff: "Coeff", real = False):
 
     c100, c000, c200, c110, c111 = [coeff(_) for _ in [(1,0,0,2), (0,0,0,3), (2,0,0,1), (1,1,0,1), (1,1,1,0)]]
     if c111 == 0:
-        from ..nvars.quadratic import structsos_quadratic
-        return structsos_quadratic(coeff)
+        # from ..nary.quadratic import structsos_nary_quadratic
+        # return structsos_nary_quadratic(coeff)
+        return None
     elif c111 < 0 or c000 < 0:
         return None
     # normalize

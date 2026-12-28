@@ -347,6 +347,7 @@ def _structsos_quintic_symmetric_sdp(coeff: 'Coeff'):
 
     x, y = None, None
     for x in intervals([det1, det2], coeff.domain):
+        x = coeff.wrap(x)
         y = _criterion(x)
         if y is not None:
             break

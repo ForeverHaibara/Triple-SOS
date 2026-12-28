@@ -56,6 +56,7 @@ function renderVisualization(data){
         }
         renderHeatmap(data.heatmap);
     }
+    _3d_vis.needsRender = true;
     // _3d_vis.controls.enableDamping = _3d_vis.in3d;
     _3d_vis.controls.enableZoom = _3d_vis.in3d;
     _3d_vis.controls.enablePan = _3d_vis.in3d;
@@ -356,8 +357,9 @@ function set3DGeometry(){
         new THREE.LineBasicMaterial({color: 0x000000, transparent: true, opacity: 0.2}));
     mesh.add(outline);
     _3d_vis.outline = outline;
+    _3d_vis.needsRender = true;
     if (_3d_vis.in3d){
-        updateTextPositions();
+        updateTextPositions(true);
     }
 }
 
@@ -438,9 +440,7 @@ function init3DVisualization(){// Get the div element
     // Animation loop
     function animate() {
         requestAnimationFrame(animate);
-        if (_3d_vis.in3d){
-            updateTextPositions();
-
+        if (_3d_vis.in3d && updateTextPositions()){
             if (_3d_vis.dashlines !== null){
                 const tetrav = _3d_vis.tetrav;
                 _3d_vis.dashlines.forEach((line, i) => {
@@ -458,7 +458,10 @@ function init3DVisualization(){// Get the div element
                 });
             }
         }        
-        renderer.render(scene, camera);
+        if (_3d_vis.needsRender){
+            renderer.render(scene, camera);
+            _3d_vis.needsRender = false;
+        }
     }
     animate();
 
@@ -563,33 +566,43 @@ function _init3DHeatmap(){
     config_3D_PointSize.oninput = function() {
         pointCloud.material.size = (this.value/10.0);
         pointCloud.material.needsUpdate = true;
+        _3d_vis.needsRender = true;
     }
     const config_3D_HeatmapOpacity = document.getElementById('config_3D_HeatmapOpacity');
     config_3D_HeatmapOpacity.oninput = function() {
         pointCloud.material.opacity = (this.value/100.0);
+        _3d_vis.needsRender = true;
         pointCloud.material.needsUpdate = true;
     }
 }
 
 
-function updateTextPositions() {
+function updateTextPositions(force = false) {
     if (sos_coeffs.length === 0){
-        return;
+        return false;
     }
-    const coeffs_view = VIEW3DPARENT;
-    const camera = _3d_vis.camera;
-    camera.updateMatrixWorld(); // Ensure the camera's world matrix is updated
-    _3d_vis.cameraViewProjectionMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    // _3d_vis.frustum.setFromProjectionMatrix(_3d_vis.cameraViewProjectionMatrix);
-    const cameraPos = camera.position;
-    const positions = _3d_vis.positions;
-    const raycaster = _3d_vis.raycaster;
-    const tetrahedron = _3d_vis.tetrahedron;
-
-    const rect = coeffs_view.getBoundingClientRect();
-    const widthHalf = rect.width/2; //coeffs_view.clientWidth / 2;
-    const heightHalf = rect.height/2; //coeffs_view.clientHeight / 2;
+    const {camera, positions, raycaster, tetrahedron, cameraViewProjectionMatrix} = _3d_vis;
+    camera.updateMatrixWorld();
+    const {width, height} = VIEW3DPARENT.getBoundingClientRect();
     const hideZeros = !document.getElementById('config_ShowZeros').checked;
+    const view = _3d_vis.labelView;
+    if (!force && view && width === view.width && height === view.height && hideZeros === view.hideZeros &&
+        camera.matrixWorldInverse.equals(view.cameraMatrix) && camera.projectionMatrix.equals(view.projectionMatrix)){
+        return false;
+    }
+    _3d_vis.labelView = {
+        width, height, hideZeros,
+        cameraMatrix: camera.matrixWorldInverse.clone(),
+        projectionMatrix: camera.projectionMatrix.clone(),
+    };
+    cameraViewProjectionMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const cameraPos = camera.position;
+    const widthHalf = width/2;
+    const heightHalf = height/2;
+    const vector = new THREE.Vector3();
+    const ray = new THREE.Vector3();
+    const intersections = [];
+    // Read the layout once before updating label styles.
     sos_coeffs.forEach((textElement, index) => {
         // Check if text is '0' and show zeros is disabled
         if (textElement.textContent === '0' && hideZeros) {
@@ -598,30 +611,29 @@ function updateTextPositions() {
         }
 
         const pos = positions[index];
-        // console.log(pos);
-
-        // Create a ray from the camera to the point
-
-        // Project 3D point to 2D screen
-        const vector = new THREE.Vector3(pos.x,pos.y,pos.z).project(camera);
+        vector.copy(pos).applyMatrix4(cameraViewProjectionMatrix);
         const x = (vector.x * widthHalf + widthHalf - 6);
         const y = (-(vector.y * heightHalf) + heightHalf - 10);
         textElement.style.left = x + 'px';
         textElement.style.top = y + 'px';
-        if (x < LABELMARGIN || x > coeffs_view.clientWidth-LABELMARGIN || y < LABELMARGIN || y > coeffs_view.clientHeight-LABELMARGIN){
+        if (x < LABELMARGIN || x > width-LABELMARGIN || y < LABELMARGIN || y > height-LABELMARGIN){
             textElement.style.display = 'none';
         }
         else{
             textElement.style.display = 'block';
         
-            const ray = pos.clone().sub(cameraPos).normalize();
-            raycaster.set(camera.position, ray);
-            const intersections = raycaster.intersectObject(tetrahedron, false);
+            ray.copy(pos).sub(cameraPos);
+            const distance = ray.length();
+            raycaster.set(cameraPos, ray.normalize());
+            intersections.length = 0;
+            raycaster.intersectObject(tetrahedron, false, intersections);
             // Ignore hits at the label itself, including boundaries of off-center hulls.
-            const isOccluded = intersections.length > 0 && intersections[0].distance < cameraPos.distanceTo(pos) - HULL_EPSILON*10;
+            const isOccluded = intersections.length > 0 && intersections[0].distance < distance - HULL_EPSILON*10;
             textElement.style.opacity = isOccluded ? 0.2 : 1;
         }
     });
+    _3d_vis.needsRender = true;
+    return true;
 }
 
 function renderCoeffs3D(degree, triangle_vals, all_gens = 'abcd'){
@@ -646,7 +658,7 @@ function renderCoeffs3D(degree, triangle_vals, all_gens = 'abcd'){
         }
         
         const coeff = document.createElement('p');
-        coeff.innerText = typeof(triangle_vals[i])==='undefined'? '': triangle_vals[i];
+        coeff.textContent = triangle_vals[i] ?? '';
         coeff.classList.add('coeff-label');
         coeff.style.position = 'absolute';
         coeff.style.color = 'black';
@@ -700,6 +712,10 @@ function renderHeatmap3D(heatmap){
 
 
 function toggleShowZeros(show) {
+    if (_3d_vis.in3d){
+        updateTextPositions();
+        return;
+    }
     // Toggle visibility of coefficient labels that have zero value
     sos_coeffs.forEach(coeff => {
         if (coeff.textContent === '0') {

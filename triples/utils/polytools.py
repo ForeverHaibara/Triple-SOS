@@ -1,7 +1,7 @@
 """
 Compatibility & enhancement tools for SymPy polys module.
 """
-from typing import Any, Callable, Dict, Tuple, List, cast, TYPE_CHECKING
+from typing import Any, Callable, Dict, Tuple, List, Union, cast, TYPE_CHECKING
 
 from sympy import Poly, ZZ, QQ
 from sympy import __version__ as _SYMPY_VERSION
@@ -66,6 +66,7 @@ FLINT_VERSION = tuple(version_tuple(_FLINT_VERSION))
 
 if TYPE_CHECKING:
     from sympy.polys.domains import Domain
+    from sympy.polys.rings import PolyElement
 
 
 def marginalize(p, *args) -> Poly:
@@ -915,3 +916,32 @@ def resultant_bezout(f: Poly, g: Poly, x: Any,
     v = v1.quo(C)
 
     return u, v, res
+
+
+###############################################################################
+#
+#                                 PolyElement
+#
+###############################################################################
+
+def coeff_wrt_drop(
+    poly: "PolyElement", index: Union["PolyElement", int], degree: int
+) -> "PolyElement":
+    """
+    Get the coefficient of `poly` with respect to `index` at degree `degree`.
+    The returned value is in a ring of the remaining variables.
+
+    Examples
+    --------
+    >>> from sympy.polys import ring, ZZ
+    >>> R, x, y, z = ring("x, y, z", ZZ)
+
+    >>> p = 2*x**4 + 3*y**4 + 10*z**2 + 10*x*z**2
+    >>> w = coeff_wrt_drop(p, 2, 2); w, w.ring.gens
+    (10*x + 10, (x, y))
+    """
+    i = poly.ring.index(index)
+    ring = poly.ring.drop(i)
+    return ring.from_dict({m[:i] + m[i+1:]: v
+        for m, v in poly.items() if m[i] == degree
+    })

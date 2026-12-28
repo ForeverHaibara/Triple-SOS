@@ -1,5 +1,6 @@
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from itertools import accumulate
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
 from mpmath import mp
@@ -19,6 +20,66 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from sympy.polys.rings import PolyElement
+
+
+AdjacentSquares = Tuple[int, List[Tuple[int, Any, Any]]]
+
+
+def adjacent_squares(values: Sequence[Any]) -> Optional[AdjacentSquares]:
+    """Try completing adjacent squares on the nonnegative half-line.
+
+    For ascending coefficients of f, return (k, blocks) such that
+    ```
+        f(t) = (1-t)**(2*k) * sum(a*t**j*(1-r*t)**2 for j, a, r in blocks).
+    ```
+    First remove common square factors at t = 1, then greedily complete
+    squares with nonnegative weights a. Use ordered field arithmetic or
+    Python integers (with exact quotients). Return None if a needed sign
+    is unknown or the greedy choice fails.
+
+    >>> adjacent_squares([0, 3, -2, 1]) == (0, [(1, 3, QQ(1, 3)), (3, QQ(2, 3), 0)])
+    True
+    >>> adjacent_squares([1, -1, -1, 1])
+    (1, [(0, 1, 0), (1, 1, 0)])
+    >>> adjacent_squares([1, -6, 13, -12, 4]) == (1, [(0, 1, 2)])
+    True
+    >>> adjacent_squares([1, -4, 6, -4, 1])
+    (2, [(0, 1, 0)])
+    >>> adjacent_squares([1, -3, 3, -1]) is None
+    True
+    >>> adjacent_squares([1, -3, 2]) is None
+    True
+    """
+    row = list(values)
+    k = 0
+    while len(row) >= 3:
+        # Divide twice by 1-t. Both remainders must vanish exactly.
+        q = list(accumulate(row))
+        if q[-1]:
+            break
+        q = list(accumulate(q[:-1]))
+        if q[-1]:
+            break
+        row = q[:-1]
+        k += 1
+
+    blocks = []
+    for j, a in enumerate(row):
+        if not a:
+            continue
+        if not (a >= 0):
+            return None
+        r: Any = 0
+        if j+1 < len(row) and row[j+1] < 0:
+            if j+2 == len(row):
+                return None
+            b = -row[j+1]
+            r = QQ(b, 2*a) if isinstance(a, int) and isinstance(b, int) else b/(2*a)
+            row[j+1] = 0
+            row[j+2] -= b*r/2
+        blocks.append((j, a, r))
+    return k, blocks
+
 
 T = float
 C = complex
@@ -609,9 +670,12 @@ def _prove_univariate(p: Poly, over_positive_reals=False) -> Optional[Tuple[SOSE
     return prod.a, prod.b
 
 
+IntervalProof = List[Tuple[Expr, List[Tuple[Expr, Poly]]]]
+
+
 def prove_univariate(poly: Union[Poly, Expr, List], interval: Tuple[Optional[Expr], Optional[Expr]]=(None, None),
     return_type = 'expr'
-) -> Optional[Union[Expr, List[Tuple[Expr, Poly]], List[Tuple[Expr, SOSlist]]]]:
+) -> Optional[Union[Expr, IntervalProof, List[Tuple[Expr, SOSlist]]]]:
     """
     Prove a univariate polynomial to be nonnegative over an interval.
 
@@ -864,7 +928,7 @@ def prove_univariate_interval(
     if not return_raw:
         return prove_univariate(poly, interval)
     # else:
-    res = prove_univariate(poly, interval, return_type='list')
+    res = cast(Optional[IntervalProof], prove_univariate(poly, interval, return_type='list'))
     if res is None:
         return None
     return [

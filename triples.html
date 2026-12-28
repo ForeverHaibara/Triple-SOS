@@ -805,8 +805,7 @@ style="width: 100%;height: 100%;max-width: 1280px;max-height: 720px;position: ab
             cur_data.timestamp = history_data[0].timestamp;
         }
 
-        let actions = parse_undefined(kwargs.actions, ['findroot']);
-        kwargs.actions = actions
+        const requestedActions = parse_undefined(kwargs.actions, ['findroot']);
 
         kwargs.parser_configs = parse_undefined(kwargs.parser_configs, {});
         const parser_configs = getParserConfigs(kwargs.parser_configs);
@@ -820,6 +819,9 @@ style="width: 100%;height: 100%;max-width: 1280px;max-height: 720px;position: ab
             if (socket === null){
                 return changeNumOfSOS(0);
             }
+            const actions = isRootFindingEnabled() ? requestedActions :
+                requestedActions.filter(action => action !== 'findroot');
+            kwargs.actions = actions;
             kwargs.sid = socket.id;
             if (actions.includes('sos')) changeNumOfSOS(sos_work.num + 1);
             
