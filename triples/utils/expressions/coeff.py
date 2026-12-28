@@ -324,12 +324,7 @@ class Coeff():
         """
         return self._partial_order.wrap(x)
 
-    @staticmethod
-    def unwrap(x: Any) -> Any:
-        """
-        Extract the original DomainElement from a PartialOrderElement.
-        """
-        return x.arg if isinstance(x, PartialOrderElement) else x
+    unwrap = staticmethod(PartialOrder.unwrap)
 
     def convert(self, x, wrap=True) -> Union['DomainElement', 'PartialOrderElement']:
         """

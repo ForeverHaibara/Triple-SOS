@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     from ....utils.expressions import Coeff
 
 
-def structsos_nary_cubic_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
+def structsos_nary_cubic_symmetric(coeff: "Coeff", real: int = 1) -> Optional["Expr"]:
     """Solve a homogeneous symmetric cubic that vanishes at the center.
 
     The caller supplies a symmetric form in at least three nonnegative variables.

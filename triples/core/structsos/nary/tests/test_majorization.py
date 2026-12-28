@@ -1,6 +1,6 @@
 """Check projection identities, including unreachable endpoints and optimal cuts."""
 from itertools import product
-from math import comb
+from math import factorial
 
 from sympy import QQ
 
@@ -13,6 +13,8 @@ from ..majorization import (
 def test_difference_reconstruction():
     # Independently expand D**k from the binomial theorem, including
     # the short right boundary and orders beyond the chain length.
+    comb = lambda n, k: factorial(n) // factorial(k) // factorial(n-k)
+
     for length in range(1, 9):
         for order in range(length+2):
             row = [0]*length

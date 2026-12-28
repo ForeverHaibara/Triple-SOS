@@ -1186,7 +1186,7 @@ def _merge_means(coeff: "Coeff") -> Optional["Expr"]:
     return Add(*proof)/factorial(len(xs)) + face.as_expr().xreplace({xs[-1]: Add(*xs)/len(xs)})
 
 
-def nary_dense_symmetric(coeff: "Coeff", real: int = True) -> Optional["Expr"]:
+def nary_dense_symmetric(coeff: "Coeff", real: int = 1) -> Optional["Expr"]:
     """Match successive equal-variable restrictions of a homogeneous symmetric form.
 
     First try dominance and hook convexity in two bases: monomial

@@ -39,7 +39,7 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
         the upper bound of the perturbation. If M is an exact matrix (e.g.
         integer or rational matrix), then the perturbation is ignored.
     upper : bool
-        If True, force M to be upper triangular. If False, M is not forced to be
+        If True, force `U` to be upper triangular. If False, `U` is not forced to be
         upper triangular. Set to False to improve numerical stability if M is
         a numerical matrix.
     signfunc : Callable
@@ -51,7 +51,8 @@ def congruence(M, perturb=0., upper=True, signfunc=None):
     Returns
     -------
     U : Matrix | ndarray
-        Upper triangular matrix.
+        Upper triangular matrix if `upper=True`.
+        Otherwise, it is not guaranteed to be upper triangular.
     D : Matrix | ndarray
         Diagonal vector (1D array).
 

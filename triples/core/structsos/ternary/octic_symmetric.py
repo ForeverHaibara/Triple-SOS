@@ -13,7 +13,7 @@ from ..utils import (
     quadratic_weighting,
     sum_y_exprs,
 )
-from ....utils.polytools import poly_sqrt
+from ....utils.polytools import poly_sqrt, coeff_wrt_drop
 
 if TYPE_CHECKING:
     from ....utils.expressions import Coeff
@@ -411,7 +411,7 @@ def _octic_lift_bases(coeff: "Coeff", sextics, cubics):
 
     def expand_axis(poly, order):
         g = poly.compose(chart).drop(c)
-        return [g.coeff_wrt(1, i).drop(1) for i in range(0, order+1, 2)]
+        return [coeff_wrt_drop(g, 1, i) for i in range(0, order+1, 2)]
 
     f0, f2, f4 = expand_axis(coeff.rep, 4)
     if not f0 or f0.degree() > 6:

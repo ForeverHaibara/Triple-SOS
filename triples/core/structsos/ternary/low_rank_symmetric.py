@@ -11,7 +11,10 @@ from sympy.utilities import subsets
 from ....utils.monomials import poly_reduce_by_symmetry
 
 from ....utils.pqr import _symmetrize
-from ....utils.polytools import FLINT_VERSION, _IS_GROUND_TYPES_FLINT, dmp_gf_factor, poly_sqrt
+from ....utils.polytools import (
+    FLINT_VERSION, _IS_GROUND_TYPES_FLINT,
+    dmp_gf_factor, poly_sqrt, coeff_wrt_drop
+)
 
 if TYPE_CHECKING:
     from typing import Callable, Optional
@@ -133,7 +136,7 @@ def _parameters(ring: 'PolyRing', a: 'PolyElement', b: 'PolyElement', c: 'PolyEl
     if not D:
         yield K.zero, K.zero
         return
-    cs = [D.coeff_wrt(x, i).drop(x) for i in range(D.degree(x), -1, -2)]
+    cs = [coeff_wrt_drop(D, x, i) for i in range(D.degree(x), -1, -2)]
 
     def common_roots(eqs):
         gcd = eqs[0].ring.zero
@@ -305,8 +308,8 @@ def _structsos_low_rank_symmetric(chart: SymmetricChart):
         R, err = (H-S**2).div(E)
         if err or R.degree(v) > 2:
             continue
-        a, b, c = [R.coeff_wrt(v, i).drop(v) for i in range(3)]
-        s0, s1 = [S.coeff_wrt(v, i).drop(v) for i in range(2)]
+        a, b, c = [coeff_wrt_drop(R, v, i) for i in range(3)]
+        s0, s1 = [coeff_wrt_drop(S, v, i) for i in range(2)]
         b = b/2
         for u, t in _parameters(coeff.ring, a, b, c, s0, s1, d):
             U = (x.drop(v)**(d-5)).mul_ground(u) + t
