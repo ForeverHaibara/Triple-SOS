@@ -4,7 +4,6 @@ import warnings
 
 import numpy as np
 from sympy import fraction, QQ
-from sympy.external.importtools import version_tuple
 from scipy import __version__ as _SCIPY_VERSION
 
 from .basis import LinearBasisTangent, LinearBasisTangentEven
@@ -15,7 +14,8 @@ from .solution import create_linear_sol_from_y_basis
 from ..solution import Solution
 from ..dispatch import _dtype_homogenize
 from ..preprocess import ProofNode, ProofTree, SolvePolynomial
-from ...sdp.arithmetic import ArithmeticTimeout
+from ...sdp.arithmetic import ArithmeticTimeout, solve_lp
+from ...sdp.arithmetic.linprog import HAS_HIGHS
 from ...utils import Root, MonomialManager, clear_polys_by_symmetry
 
 if TYPE_CHECKING:
@@ -24,20 +24,10 @@ if TYPE_CHECKING:
     from .basis import LinearBasis
     from ..problem import InequalityProblem
 
-if tuple(version_tuple(_SCIPY_VERSION)) >= (1, 6):
-    LINPROG_OPTIONS = {
-        "method": "highs-ds",
-        "options": {
-            "presolve": False,
-        }
-    }
-else:
-    LINPROG_OPTIONS = {
-        "method": "simplex",
-        "options": {
-            "presolve": False,
-        }
-    }
+LINPROG_OPTIONS = {
+    "method": "highs-ds" if HAS_HIGHS else "simplex",
+    "options": {"presolve": False},
+}
 
 
 if _SCIPY_VERSION in ("1.15.0","1.15.1","1.15.2"):
@@ -318,9 +308,7 @@ class LinearSOSSolver(ProofNode):
             return
 
         verbose = configs['verbose']
-        time_limit = configs['time_limit']
-        end_time = perf_counter() + time_limit
-        time_limit = ArithmeticTimeout.make_checker(time_limit)
+        time_limit = ArithmeticTimeout.make_checker(configs['time_limit'])
 
         if self.problem.roots is None:
             # domain = self.problem.expr.domain
@@ -423,22 +411,19 @@ class LinearSOSSolver(ProofNode):
                 ##############################################
                 # main function: linear programming
                 ##############################################
-                linear_sos = None
-                with warnings.catch_warnings(record=True) as __warns:
-                    warnings.simplefilter('once')
-                    from scipy.optimize import linprog
-                    try:
-                        linprog_options = configs['linprog_options']
-                        if linprog_options.get('method', '').startswith('highs'):
-                            linprog_options = linprog_options.copy()
-                            linprog_options['options'] = linprog_options.get('options', {}).copy()
-                            tl = linprog_options['options'].get('time_limit', np.inf)
-                            tl = min([tl, end_time - perf_counter(), configs['linprog_time_limit']])
-                            linprog_options['options']['time_limit'] = tl
-
-                        linear_sos = linprog(optimized, A_eq=arrays.T, b_eq=b, **linprog_options)
-                    except Exception:
-                        pass
+                try:
+                    linear_sos = solve_lp(
+                        optimized, arrays.T, b,
+                        time_limit=time_limit, solver_time_limit=configs['linprog_time_limit'],
+                        **configs['linprog_options'],
+                    )
+                except ArithmeticTimeout:
+                    time_limit()
+                    if verbose:
+                        print('\tLP time limit reached.')
+                    break
+                except Exception:
+                    linear_sos = None
                 if linear_sos is None or not linear_sos.success:
                     # lift the degree up and retry
                     if linear_sos is not None and 'time limit' in linear_sos.message.lower():

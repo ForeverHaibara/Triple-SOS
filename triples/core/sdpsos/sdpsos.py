@@ -1,15 +1,17 @@
-from itertools import combinations
+from importlib import import_module
 from time import perf_counter
 from typing import (
     Union, Optional, List, Tuple, Dict, Callable,
     Generator, Any, TYPE_CHECKING
 )
 
-from sympy import Integer, Mul, ZZ, QQ, RR
+from sympy import Integer, ZZ, QQ, RR
 from sympy import MutableDenseMatrix as Matrix
 
+from .qmodule import get_qmodule_list
 from .sos import SOSPoly
 from ..preprocess import ProofNode, ProofTree, SolvePolynomial
+from ..preprocess.affine import find_conic_combination
 from ...utils import MonomialManager, clear_polys_by_symmetry
 from ...sdp import ArithmeticTimeout
 from ...sdp.rationalize import SDPRationalizeError, DualRationalizer
@@ -73,71 +75,6 @@ def _vector_complement(row: Matrix):
     return A, b
 
 
-def _get_qmodule_list(
-    poly: "Poly",
-    ineq_constraints: List[Tuple["Poly", "Expr"]],
-    degree: Optional[int] = None,
-    ineq_constraints_with_trivial: bool = True,
-    preordering: str = "linear-progressive",
-    is_homogeneous: bool = True
-) -> Generator[List[Tuple["Poly", "Expr"]], None, None]:
-    """
-    Generate the (generators of the) qmodule for the given problem.
-    """
-    _ACCEPTED_PREORDERINGS = ['none', 'linear', 'linear-progressive']
-    if preordering not in _ACCEPTED_PREORDERINGS:
-        raise ValueError("Invalid preordering method, expected one of %s, received %s." % (str(_ACCEPTED_PREORDERINGS), preordering))
-
-    if degree is None:
-        degree = poly.total_degree()
-    poly_one = poly.one
-
-    def degree_filter(polys_and_exprs):
-        return [pe for pe in polys_and_exprs if pe[0].total_degree() <= degree \
-                    and ((degree - pe[0].total_degree()) % 2 == 0 if is_homogeneous else True)]
-
-    if preordering == 'none':
-        if ineq_constraints_with_trivial:
-            ineq_constraints = [(poly_one, Integer(1))] + ineq_constraints
-        ineq_constraints = degree_filter(ineq_constraints)
-        yield ineq_constraints
-        return
-
-    linear_ineqs = []
-    nonlin_ineqs = [(poly_one, Integer(1))]
-    for ineq, e in ineq_constraints:
-        if ineq.is_linear:
-            linear_ineqs.append((ineq, e))
-        else:
-            nonlin_ineqs.append((ineq, e))
-
-    qmodule = nonlin_ineqs if ineq_constraints_with_trivial else nonlin_ineqs[1:]
-    qmodule = degree_filter(qmodule)
-    if 'progressive' in preordering:
-        yield qmodule.copy()
-    for n in range(1, len(linear_ineqs) + 1):
-        has_additional = False
-        for comb in combinations(linear_ineqs, n):
-            mul = poly_one
-            for c in comb:
-                mul = mul * c[0]
-            d = mul.total_degree()
-            if d > degree:
-                continue
-            mul_expr = Mul(*(c[1] for c in comb))
-            for ineq, e in nonlin_ineqs:
-                new_d = d + ineq.total_degree()
-                if new_d <= degree and ((not is_homogeneous) or (degree - new_d) % 2 == 0):
-                    qmodule.append((mul * ineq, mul_expr * e))
-                    has_additional = True
-
-        if has_additional and 'progressive' in preordering:
-            yield qmodule.copy()
-    if 'progressive' not in preordering:
-        # yield them all at once
-        yield qmodule
-
-
 def _is_infeasible(
     poly: "Poly",
     qmodule: List["Poly"],
@@ -154,7 +91,8 @@ def _is_infeasible(
 
     nvars = len(poly.gens)
     if len(ideal) == 0:
-        if all(_.is_monomial for _ in qmodule):
+        # Opposite signs can cancel the highest powers of a variable.
+        if all(g.is_monomial and g.LC() > 0 for g in qmodule):
             qmodule_m = [_.monoms()[0] for _ in qmodule]
             # if the poly has odd degree on some var, but all monomials are even up to permutation,
             # then the poly is not SOS
@@ -225,7 +163,14 @@ class SDPSOSSolver(ProofNode):
     Parameters
     ----------
     lift_degree_limit: int
-        The maximum lift degree to explore. Default is 2.
+        The maximum degree of a variable denominator. Default is 2.
+    direct_degree_limit: Optional[int]
+        For nonhomogeneous problems, try direct SOS certificates up to this
+        total degree before searching for denominators. By default only the
+        degree of the target is tried. The initial degree is always included.
+    reduce_qmodule: bool
+        Use a verified affine representation of 1 to reduce product families.
+        Requires the trivial generator. Default is False.
     wedderburn: bool
         Whether to use the wedderburn decomposition. Defaults to True.
     dof_limit: int
@@ -255,6 +200,8 @@ class SDPSOSSolver(ProofNode):
     """
     default_configs = {
         "lift_degree_limit": 2,
+        "direct_degree_limit": None,
+        "reduce_qmodule": False,
         "wedderburn": True,
         "dof_limit": 7000,
         "solver": None,
@@ -272,51 +219,88 @@ class SDPSOSSolver(ProofNode):
     problem: "InequalityProblem[Poly]"
     _wrapped_problem: Tuple["InequalityProblem[Poly]", Any]
     _symmetry: MonomialManager
+    _has_unit_relation: bool = False
     _complexity_models = True
 
-    def _prepare_qmodule(self, lift_degree: int, configs) -> Generator:
+    def _check_unit_relation(self, configs) -> bool:
+        """Only affine terms fit the single spare degree of an odd remainder."""
+        if (not configs['reduce_qmodule'] or not configs['ineq_constraints_with_trivial']
+                or configs['preordering'] == 'none' or self.problem.is_homogeneous):
+            return False
+        problem = self._wrapped_problem[0]
+        cone = [p for p in problem.ineq_constraints if p.total_degree() == 1]
+        span = [p for p in problem.eq_constraints if p.total_degree() == 1]
+        if not cone or all(p.is_homogeneous for p in cone + span):
+            return False
+
+        # Exclude SciPy's lazy import from the optional search budget.
+        import_module('scipy.optimize')
+        remaining = configs['expected_end_time'] - perf_counter()
+        try:
+            unit = find_conic_combination(
+                problem.expr.one, cone, span, time_limit=min(0.25, remaining * 0.1))
+        except ArithmeticTimeout:
+            if perf_counter() >= configs['expected_end_time']:
+                raise
+            unit = None
+        if configs['verbose']:
+            if unit is None:
+                print("No unit relation found")
+            else:
+                cone_terms, span_terms = unit
+                terms = [f"({c})*({p.as_expr()})" for p, c in cone_terms + span_terms]
+                print("Unit relation = 1 = " + " + ".join(terms))
+        return unit is not None
+
+    def _prepare_qmodule(self, degree: int, lift_degree: int, configs) -> Generator:
         from ..structsos.utils import zip_longest
 
         problem = self._wrapped_problem[0]
         poly = problem.expr
-        ineq_constraints = problem.ineq_constraints
         eq_constraints = problem.eq_constraints
         symmetry = self._symmetry
 
-        qmodule_list = _get_qmodule_list(
-            poly, ineq_constraints.items(),
-            degree = poly.total_degree() + lift_degree,
-            ineq_constraints_with_trivial = configs['ineq_constraints_with_trivial'],
-            preordering = configs['preordering'],
-            is_homogeneous = self.problem.is_homogeneous
-        )
+        check_time = ArithmeticTimeout.make_checker(configs['expected_end_time'] - perf_counter())
 
-        poly_qmodule_list = (None,)
-        if lift_degree > 0:
-            poly_qmodule_list = _get_qmodule_list(
-                poly, ineq_constraints.items(),
-                degree = lift_degree,
-                ineq_constraints_with_trivial = configs['ineq_constraints_with_trivial'],
-                preordering = configs['preordering'],
-                is_homogeneous = self.problem.is_homogeneous
+        def qm(degree, has_unit_relation):
+            return get_qmodule_list(
+                poly, problem.ineq_constraints.items(), degree=degree,
+                ineq_constraints_with_trivial=configs['ineq_constraints_with_trivial'],
+                preordering=configs['preordering'],
+                is_homogeneous=self.problem.is_homogeneous,
+                has_unit_relation=has_unit_relation,
+                time_limit=check_time,
             )
 
-        ideal = eq_constraints
-        for qmodule, poly_qmodule in zip_longest(qmodule_list, poly_qmodule_list):
+        numerators = qm(degree, self._has_unit_relation)
+        # Avoid rewriting a denominator modulo the ideal.
+        denominator_unit = self._has_unit_relation and not eq_constraints
+        denominators = qm(lift_degree, denominator_unit) if lift_degree else (None,)
+        for qmodule, poly_qmodule in zip_longest(numerators, denominators):
+            check_time()
+            if lift_degree and not poly_qmodule:
+                continue
             qmodule_tuples = clear_polys_by_symmetry(qmodule, poly.gens, symmetry)
             qmodule = [e[0] for e in qmodule_tuples]
-
-            if _is_infeasible(poly, qmodule, ideal, symmetry.perm_group):
+            if not qmodule and not eq_constraints and not poly.is_zero:
                 continue
-
-            if configs["verbose"]:
-                print(f"Lift Degree = {lift_degree}")
-                print(f"Qmodule = {[p.as_expr() for p in qmodule]}\n"
-                      f"Ideal   = {[p.as_expr() for p in eq_constraints]}")
+            # This test concerns f itself. It does not apply to f times
+            # a polynomial whose coefficients are still unknown.
+            if not lift_degree and _is_infeasible(poly, qmodule, eq_constraints, symmetry.perm_group):
+                continue
 
             poly_qmodule_tuples = None
             if poly_qmodule:
                 poly_qmodule_tuples = clear_polys_by_symmetry(poly_qmodule, poly.gens, symmetry)
+            if configs["verbose"]:
+                print(f"Degree = {degree}, Lift Degree = {lift_degree}")
+                if poly_qmodule_tuples:
+                    print(f"Numerator Qmodule = {[p.as_expr() for p in qmodule]}")
+                    print(f"Denominator Qmodule = {[p.as_expr() for p, _ in poly_qmodule_tuples]}")
+                else:
+                    print(f"Qmodule = {[p.as_expr() for p in qmodule]}")
+                print(f"Ideal   = {[p.as_expr() for p in eq_constraints]}")
+            if poly_qmodule_tuples:
                 poly_qmodule_tuples = [(k * -poly, v) for k, v in poly_qmodule_tuples]
             yield qmodule_tuples, poly_qmodule_tuples
 
@@ -337,7 +321,8 @@ class SDPSOSSolver(ProofNode):
         if poly_qmodule is None:
             sos = SOSPoly(poly, poly.gens,
                 qmodule = qmodule, ideal = ideal,
-                symmetry = symmetry.perm_group, roots = roots, degree=degree
+                symmetry = symmetry.perm_group, roots = roots, degree=degree,
+                is_homogeneous=self.problem.is_homogeneous,
             )
         else:
             sos = SOSPoly(poly.zero, poly.gens,
@@ -414,30 +399,12 @@ class SDPSOSSolver(ProofNode):
         return sdpp
 
 
-    def _explore_lift_degree(self, configs):
-        if (self.state < 0) or self.state > configs["lift_degree_limit"]:
-            # prevent dead loop
-            self.state = -1
-            self.finished = True
-            return
-
-        # Increase the status here to prevent the node getting killed in
-        # the middle (which will not change the status, leading to infinite loop)
-        lift_degree = self.state
-        self.state += 1
-
-        problem = self._wrapped_problem[0]
-        poly = problem.expr
-        # ineq_constraints = problem.ineq_constraints
-        eq_constraints = problem.eq_constraints
-
+    def _explore_degree(self, degree: int, lift_degree: int, configs):
+        eq_constraints = self._wrapped_problem[0].eq_constraints
         verbose = configs["verbose"]
         unstable_eig_threshold = configs["unstable_eig_threshold"]
-
-        degree = poly.total_degree() + lift_degree
-
         ideal = list(eq_constraints.keys())
-        for qmodule_tuples, poly_qmodule_tuples in self._prepare_qmodule(lift_degree, configs):
+        for qmodule_tuples, poly_qmodule_tuples in self._prepare_qmodule(degree, lift_degree, configs):
             qmodule = [e[0] for e in qmodule_tuples]
             poly_qmodule = [e[0] for e in poly_qmodule_tuples] if poly_qmodule_tuples else None
 
@@ -501,17 +468,6 @@ class SDPSOSSolver(ProofNode):
 
                 continue
 
-        # We add a second check here to prevent
-        # it triggers a new round of `explore`
-        # note that self.state has already increased
-        if self.state > configs["lift_degree_limit"]:
-            self.state = -1
-            self.finished = True
-            return
-
-        # loop
-        self._explore_lift_degree(configs)
-
     def _as_solution(self,
         sos: SOSPoly,
         qmodule: Dict[int, "Expr"],
@@ -560,9 +516,11 @@ class SDPSOSSolver(ProofNode):
                 self.finished = True
                 return None
 
-            symmetry = MonomialManager(len(poly.gens), self.problem.identify_symmetry())
+            symmetry = MonomialManager(len(poly.gens), self.problem.identify_symmetry(),
+                                       is_homogeneous=self.problem.is_homogeneous)
             self._symmetry = symmetry
             self._wrapped_problem = self.problem.wrap_constraints(symmetry.perm_group)
+            self._has_unit_relation = self._check_unit_relation(configs)
 
         if configs['verbose']:
             degree = self.problem.reduce(lambda x: x.total_degree(), max)
@@ -570,8 +528,23 @@ class SDPSOSSolver(ProofNode):
             print('Identified Symmetry = %s' % \
                   str(self._symmetry.perm_group).replace('\n', '').replace('  ',''))
 
-        # explore lift degree, from degree = 0
-        self._explore_lift_degree(configs)
+        # Keep the direct truncation independent of the denominator budget.
+        d = 0 if self.problem.expr.is_zero else self.problem.expr.total_degree()
+        direct_limit = configs['direct_degree_limit']
+        extra = 0 if self.problem.is_homogeneous or direct_limit is None else max(0, direct_limit - d)
+        while self.state <= extra + configs['lift_degree_limit']:
+            step = self.state
+            self.state += 1
+            if step <= extra:
+                degree, lift = d + step, 0
+            else:
+                lift = step - extra
+                degree = d + lift
+            self._explore_degree(degree, lift, configs)
+            if self.finished or self.solution is not None:
+                return
+        self.state = -1
+        self.finished = True
 
 
 def SDPSOS(
@@ -582,6 +555,8 @@ def SDPSOS(
     symmetry: Optional["PermutationGroup"] = None,
     roots: Optional[List["Root"]] = None,
     lift_degree_limit: int = 2,
+    direct_degree_limit: Optional[int] = None,
+    reduce_qmodule: bool = False,
     wedderburn: bool = True,
     dof_limit: int = 7000,
     solver: Optional[str] = None,
@@ -614,7 +589,16 @@ def SDPSOS(
     roots: Optional[List[Root]]
         The roots of the polynomial satisfying constraints. When it is None, it will be automatically generated.
     lift_degree_limit: int
-        The maximum lift degree to explore. Default is 2.
+        Maximum degree of a variable denominator. Use 0 for direct SOS only.
+    direct_degree_limit: Optional[int]
+        Maximum total degree for direct certificates of nonhomogeneous
+        problems, tried before variable denominators. Defaults to the target
+        degree, which is always tried.
+    reduce_qmodule: bool
+        Try to represent 1 as a nonnegative combination of affine constraints
+        modulo affine equalities. Use this identity to reduce product families
+        in direct models, lifted numerators and, without equalities, denominators.
+        Requires the trivial generator. Default is False.
     wedderburn: bool
         Whether to use the wedderburn decomposition. Defaults to True.
     dof_limit: int
@@ -680,6 +664,16 @@ def SDPSOS(
     + 8*(x*y - z**2)**2*(x*y + z**2)**2)/(4*(2*z**2 + (-x + y)**2 + (x - y)**2 + 2*(x + y)**2))
 
 
+    ### Direct truncation
+
+    An affine quadratic module may need more than the target degree, even
+    without a denominator or products of distinct constraints.
+
+    >>> sol = SDPSOS(1-x**2, [1-x, 1+x], preordering='none',
+    ...              direct_degree_limit=3, lift_degree_limit=0)
+    >>> (sol.solution.doit() - (1-x**2)).expand()
+    0
+
     ### Specifying Roots
 
     Currently SDPSOS first identifies the equality cases to apply facial reduction
@@ -702,6 +696,8 @@ def SDPSOS(
         },
         SDPSOSSolver: {
             "lift_degree_limit": lift_degree_limit,
+            "direct_degree_limit": direct_degree_limit,
+            "reduce_qmodule": reduce_qmodule,
             "wedderburn": wedderburn,
             "dof_limit": dof_limit,
             "solver": solver,

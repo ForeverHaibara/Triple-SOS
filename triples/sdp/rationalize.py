@@ -12,12 +12,12 @@ except ImportError:
 from .arithmetic import (
     ArithmeticTimeout, matadd, matmul, matmul_multiple, solve_undetermined_linear,
     sqrtsize_of_mat, congruence, rep_matrix_from_numpy, rep_matrix_to_numpy, lll,
-    is_zz_qq_mat,
+    is_nonnegative_mat, is_zz_qq_mat,
 )
 from .backends import SDPError
 from .arithmetic.linsolve import recover_affine_candidates
 from .facial import (
-    _MAX_SPECTRAL_COEFFICIENTS, _direction_supports, _nonnegative_weights,
+    _MAX_SPECTRAL_COEFFICIENTS, _direction_supports,
     _rounded_positive_eigendirections,
 )
 
@@ -289,8 +289,12 @@ class DualRationalizer:
                 equations = Matrix.vstack(*(term.form for term in terms)).T
                 rhs = Matrix.zeros(equations.rows, 1)
                 rhs[0] = -1
-                weights = _nonnegative_weights(equations, rhs, check_time=check_probe_time)
-                if weights is None:
+                try:
+                    weights, _ = solve_undetermined_linear(equations, rhs, time_limit=check_probe_time)
+                except ValueError:
+                    continue
+                if (not is_nonnegative_mat(weights)
+                        or matmul(equations, weights, time_limit=check_probe_time) != rhs):
                     continue
                 certificate: InfeasibilityCertificate = {}
                 atoms_by_key: Dict[Any, List[Tuple[Matrix, Rational]]] = {}

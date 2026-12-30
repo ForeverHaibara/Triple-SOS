@@ -1,6 +1,5 @@
 """Search for exact exposing certificates in PSD subcones."""
 
-import warnings
 from fractions import Fraction
 from itertools import chain
 from math import gcd
@@ -10,20 +9,18 @@ from typing import (
 )
 
 import numpy as np
-from scipy import __version__ as _SCIPY_VERSION
 from scipy.linalg import qr
 from sympy import MutableDenseMatrix as Matrix
-from sympy.external.importtools import version_tuple
 
 from .arithmetic import (
-    ArithmeticTimeout, is_zz_qq_mat, matmul, rep_matrix_to_numpy,
-    solve_undetermined_linear, sqrtsize_of_mat,
+    ArithmeticTimeout, is_nonnegative_mat, is_zz_qq_mat, matmul, rep_matrix_to_numpy,
+    solve_lp, solve_undetermined_linear, sqrtsize_of_mat,
 )
+from .arithmetic.linprog import HAS_HIGHS
 
 if TYPE_CHECKING:
     from .arithmetic import TimeChecker, TimeLimit
 
-_HAS_HIGHS = tuple(version_tuple(_SCIPY_VERSION)) >= (1, 6)
 _MAX_SUPPORT = 128
 # Bound the dense coefficient arrays for searches using general directions.
 _MAX_SPECTRAL_COEFFICIENTS = 128_000
@@ -107,24 +104,7 @@ def _rounded_positive_eigendirections(
                 yield direction
 
 
-def _nonnegative_weights(
-    equations: Matrix,
-    rhs: Matrix,
-    *,
-    check_time: 'TimeChecker',
-) -> Optional[Matrix]:
-    """Reconstruct nonnegative weights and check every equation over QQ."""
-    try:
-        weights, _ = solve_undetermined_linear(equations, rhs, time_limit=check_time)
-    except ValueError:
-        return None
-    if (any(w.is_nonnegative is not True for (w,) in weights.tolist())
-            or matmul(equations, weights, time_limit=check_time) != rhs):
-        return None
-    return weights
-
-
-def _lp_supports(
+def _pairing_supports(
     coefficients: np.ndarray,
     objective: np.ndarray,
     *,
@@ -146,45 +126,32 @@ def _lp_supports(
     scale = np.max(np.abs(coefficients), axis=1, keepdims=True)
     coefficients /= np.where(scale == 0, 1, scale)
 
-    from scipy.optimize import linprog
-
-    remaining = check_time.remaining()
-    if remaining is not None and remaining <= 0:
-        return
-    check_lp_time = check_time.with_limit(0.25)
-    callback = None
-    if _HAS_HIGHS:
-        method = 'highs'
-        options = {'primal_feasibility_tolerance': 1e-9}
-    else:
-        method = 'simplex'
-        options = {'tol': 1e-9, 'maxiter': 1000}
-
-        def callback(_):
-            check_lp_time()
-
     width, count = coefficients.shape
+    options = ({'primal_feasibility_tolerance': 1e-9} if HAS_HIGHS
+               else {'tol': 1e-9, 'maxiter': 1000})
     try:
-        if _HAS_HIGHS:
-            options['time_limit'] = check_lp_time.remaining()
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter('once')
-            result = linprog(objective, A_eq=np.vstack([coefficients, np.ones(count)]),
-                b_eq=np.r_[np.zeros(width), 1.], bounds=(0, None), method=method,
-                options=options, callback=callback)
+        result = solve_lp(
+            objective, np.vstack([coefficients, np.ones(count)]), np.r_[np.zeros(width), 1.],
+            options=options, time_limit=check_time, solver_time_limit=0.25,
+        )
     except ArithmeticTimeout:
         check_time()
         return
-    check_time()
-    if result.success and (objective_row is None or result.fun < -1e-9):
-        support = np.flatnonzero(result.x > 1e-10)
-        if 0 < len(support) <= _MAX_SUPPORT:
-            yield support
-        if not _HAS_HIGHS:
-            # Simplex can leave small positive weights outside the true support.
-            trimmed = support[result.x[support] > 1e-8]
-            if 0 < len(trimmed) <= _MAX_SUPPORT and len(trimmed) != len(support):
-                yield trimmed
+    if not result.success:
+        return
+    if objective_row is not None and (not np.isfinite(result.fun) or result.fun >= -1e-9):
+        return
+    weights = np.asarray(result.x)
+    if not np.isfinite(weights).all():
+        return
+    support = np.flatnonzero(weights > 1e-10)
+    if 0 < len(support) <= _MAX_SUPPORT:
+        yield support
+    if not HAS_HIGHS:
+        # Simplex can leave small positive weights outside the true support.
+        trimmed = support[weights[support] > 1e-8]
+        if 0 < len(trimmed) <= _MAX_SUPPORT and len(trimmed) != len(support):
+            yield trimmed
 
 
 def find_exposing_nullspace(
@@ -330,7 +297,7 @@ def _coordinate_supports(
         if remaining is not None and remaining <= 0:
             break
         coefficients, directions = _coordinate_columns(blocks, sizes, pairs, check_time=check_time)
-        for indices in _lp_supports(coefficients, np.zeros(count), check_time=check_time):
+        for indices in _pairing_supports(coefficients, np.zeros(count), check_time=check_time):
             yield [_coordinate_term(blocks, sizes, directions[i]) for i in indices]
 
 
@@ -460,8 +427,13 @@ def _positive_support(
     equations = Matrix.vstack(*forms).T.col_join(Matrix.ones(1, len(forms)))
     rhs = Matrix.zeros(equations.rows, 1)
     rhs[-1] = 1
-    weights = _nonnegative_weights(equations, rhs, check_time=check_time)
-    return [] if weights is None else [i for i, (w,) in enumerate(weights.tolist()) if w.is_positive]
+    try:
+        weights, _ = solve_undetermined_linear(equations, rhs, time_limit=check_time)
+    except ValueError:
+        return []
+    if not is_nonnegative_mat(weights) or matmul(equations, weights, time_limit=check_time) != rhs:
+        return []
+    return [i for i, w in enumerate(weights) if w.is_positive]
 
 
 def _expose_supports(
@@ -504,7 +476,7 @@ def _direction_supports(
         costs.append(cost)
         check_time()
 
-    for indices in _lp_supports(
+    for indices in _pairing_supports(
         np.asarray(columns).T, np.asarray(costs), check_time=check_time,
         objective_row=objective_row,
     ):

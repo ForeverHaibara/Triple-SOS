@@ -1,13 +1,22 @@
 import numpy as np
 from scipy import sparse
 from sympy import MutableDenseMatrix as Matrix
-from sympy import Poly, RR, QQ
+from sympy import Poly, RR, QQ, Symbol
 from sympy.abc import z
 
 from ..matop import (
-    FLINT_TYPE, is_zz_qq_mat, permute_matrix_rows,
+    FLINT_TYPE, is_nonnegative_mat, is_zz_qq_mat, permute_matrix_rows,
     rep_matrix_to_numpy, rep_matrix_to_scipy
 )
+
+
+def test_is_nonnegative_mat():
+    assert is_nonnegative_mat(Matrix.zeros(0, 1))
+    assert is_nonnegative_mat(Matrix([[0, 1], [2, 3]]) / 5)
+    assert not is_nonnegative_mat(Matrix([[1, 0], [0, -1]]) / 10**30)
+    assert not is_nonnegative_mat(Matrix([z]))
+    assert is_nonnegative_mat(Matrix([Symbol("t", nonnegative=True)]))
+
 
 def test_permute_matrix_rows():
     mats = [
