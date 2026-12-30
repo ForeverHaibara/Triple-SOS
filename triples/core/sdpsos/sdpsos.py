@@ -138,7 +138,7 @@ class SDPSOSSolver(ProofNode):
         degree of the target is tried. The initial degree is always included.
     reduce_qmodule: bool
         Use a verified affine representation of 1 to reduce product families.
-        Requires the trivial generator. Default is False.
+        Requires the trivial generator. Default is True.
     wedderburn: bool
         Whether to use the wedderburn decomposition. Defaults to True.
     dof_limit: int
@@ -169,7 +169,7 @@ class SDPSOSSolver(ProofNode):
     default_configs = {
         "lift_degree_limit": 2,
         "direct_degree_limit": None,
-        "reduce_qmodule": False,
+        "reduce_qmodule": True,
         "wedderburn": True,
         "dof_limit": 7000,
         "solver": None,
@@ -526,7 +526,7 @@ def SDPSOS(
     roots: Optional[List["Root"]] = None,
     lift_degree_limit: int = 2,
     direct_degree_limit: Optional[int] = None,
-    reduce_qmodule: bool = False,
+    reduce_qmodule: bool = True,
     wedderburn: bool = True,
     dof_limit: int = 7000,
     solver: Optional[str] = None,
@@ -568,7 +568,7 @@ def SDPSOS(
         Try to represent 1 as a nonnegative combination of affine constraints
         modulo affine equalities. Use this identity to reduce product families
         in direct models, lifted numerators and, without equalities, denominators.
-        Requires the trivial generator. Default is False.
+        Requires the trivial generator. Default is True.
     wedderburn: bool
         Whether to use the wedderburn decomposition. Defaults to True.
     dof_limit: int
