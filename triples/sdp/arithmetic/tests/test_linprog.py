@@ -24,13 +24,23 @@ def test_solve_lp_options(monkeypatch):
         solve_lp([1], [[1]], [1], time_limit=-1.)
 
 
+    # test callback
     events = []
 
-    def solve(c, **kwargs):
-        assert kwargs['method'] == 'simplex'
+    def solve(*args, **kwargs):
         kwargs['callback']('step')
         return SimpleNamespace(success=True)
 
-    monkeypatch.setattr('scipy.optimize.linprog', solve)
-    result = solve_lp([1], [[1]], [1], method='simplex', callback=events.append, time_limit=2.)
+    result = solve_lp([1], [[1]], [1], method=solve,
+                      callback=events.append, time_limit=2.)
     assert result.success and events == ['step']
+
+
+    # test custom solver
+    result = SimpleNamespace(success=False)
+
+    def solve(c, A_eq, b_eq, *, bounds):
+        assert (c, A_eq, b_eq, bounds) == ([2], [[3]], [4], (0, 5))
+        return result
+
+    assert solve_lp([2], [[3]], [4], method=solve, bounds=(0, 5)) is result

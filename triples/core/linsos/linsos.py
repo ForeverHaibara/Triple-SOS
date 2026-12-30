@@ -91,6 +91,9 @@ class LinearSOSSolver(ProofNode):
         Assertion failed: abs_value < pivot_tolerance, file ../../scipy/_lib/highs/src/util/HFactor.cpp,
         line 1474. Thus, for stability, we use `presolve == False` by default. However, setting it
         to True could be slightly faster.
+
+        If the option `method` is not a string but a callable, it is used as a custom solver
+        to replace `scipy.optimize.linprog`. It must accept `method(c, A_eq=A_eq, b_eq=b_eq, **kwargs)`.
     linprog_time_limit: float
         The time limit for linear programming in seconds. Defaults to 300.0. Since the simplex
         method runs in exponential time in the worst case, this prevents the solver from running too long.
