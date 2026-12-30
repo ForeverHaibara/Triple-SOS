@@ -5,7 +5,7 @@ import pytest
 from sympy import Poly, sympify
 from sympy.abc import a, b, c, x, y
 
-from ..qmodule import combinations_by_key, get_qmodule_list
+from ..qmodule import combinations_by_key, get_qmodule_list, is_qmodule_infeasible
 from ....sdp import ArithmeticTimeout
 
 
@@ -62,3 +62,51 @@ def test_qmodule():
     # Test timeout
     with pytest.raises(ArithmeticTimeout):
         _qm([x, y], 2, time_limit=-1)
+
+
+def test_is_qmodule_infeasible():
+    def rejected(f, qmodule, degree=4, homogeneous=False, ideal=()):
+        return is_qmodule_infeasible(
+            Poly(f, x, y), [Poly(g, x, y) for g in qmodule],
+            [Poly(h, x, y) for h in ideal], degree, is_homogeneous=False)
+
+    assert not rejected(0, [], 0)
+    assert rejected(x, [], 1)
+    assert not rejected(x, [], 1, ideal=[x])
+    assert rejected(x, [1], 1, ideal=[x*y])
+    # The linear weights cannot affect the quadratic part until degree 3.
+    assert rejected(x*(1-x), [1, x, 1-x], 2)
+    assert not rejected(x*(1-x), [1, x, 1-x], 3)
+    # At the origin the upper bounds are positive constants.
+    assert rejected(x*y, [1, x, y, 1-x, 1-y], 6)
+    assert not rejected(x*y, [1, x, y, 1-x, 1-y, x*y], 6)
+    # Equal parity alone does not ensure divisibility or the correct sign.
+    assert rejected(x, [x*y**2], 3)
+    assert rejected(x**2+x**4, [x**4, 1+x**4], 4)
+    assert rejected(x, [1, -x, y, -x*y], 3)
+    assert not rejected(-x, [1, -x, y, -x*y], 3)
+    # (1+x)^2 - x^2 and (1+x)^2 - 1 cancel at opposite ends.
+    assert not rejected(1+2*x, [1, -x**2], 2)
+    assert not rejected(x**2+2*x, [1, -1], 2)
+
+
+    def rejected(f, weights, degree=4, homogeneous=False):
+        return is_qmodule_infeasible(
+            Poly(f, a, b, c), (Poly(g, a, b, c) for g in weights), [],
+            degree, is_homogeneous=homogeneous)
+
+    # The odd degree in b is invisible at both graded lex extremes.
+    assert rejected(a**4 + a*b**3 + c**4, [1], 4, homogeneous=True)
+    # Both grlex ends match 1. Only the b projection sees the obstruction.
+    assert rejected(a**4 - b**4 + c**4, [1])
+    assert rejected(a**4 + a*b**3 + c**4, [1, 1 + b**2])
+    # Opposite signs cannot hide b**4 until both blocks can reach degree 4.
+    assert rejected(a**4 - b**4 + c**4, [1, b, -b])
+    assert not rejected(a**4 - b**4 + c**4, [1, b, -b], 5)
+    # Only the lexicographically smallest term has a negative coefficient.
+    assert rejected(a**6 + a**2*c**4 + b**6 - b**4*c**2, [1], 6, homogeneous=True)
+    # The b-leading face contains a negative cross term between two squares.
+    assert not rejected(b**2*(a-c)**2, [1], homogeneous=True)
+
+    with pytest.raises(ArithmeticTimeout):
+        is_qmodule_infeasible(Poly(x, x), [], [], 1, is_homogeneous=True, time_limit=-1)

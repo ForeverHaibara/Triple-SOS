@@ -8,7 +8,7 @@ from typing import (
 from sympy import Integer, ZZ, QQ, RR
 from sympy import MutableDenseMatrix as Matrix
 
-from .qmodule import get_qmodule_list
+from .qmodule import get_qmodule_list, is_qmodule_infeasible
 from .sos import SOSPoly
 from ..preprocess import ProofNode, ProofTree, SolvePolynomial
 from ..preprocess.affine import find_conic_combination
@@ -73,38 +73,6 @@ def _vector_complement(row: Matrix):
     b = {nz: {0: one / v}}
     b = rep_matrix_from_dict(b, (n, 1), rep.domain)
     return A, b
-
-
-def _is_infeasible(
-    poly: "Poly",
-    qmodule: List["Poly"],
-    ideal: Union[list, dict],
-    perm_group: "PermutationGroup",
-) -> bool:
-    """
-    Check if the problem is trivially infeasible. Returns True if infeasible.
-    """
-    if poly.is_zero:
-        return False
-    if len(qmodule) == 0 and len(ideal) == 0:
-        return True
-
-    nvars = len(poly.gens)
-    if len(ideal) == 0:
-        # Opposite signs can cancel the highest powers of a variable.
-        if all(g.is_monomial and g.LC() > 0 for g in qmodule):
-            qmodule_m = [_.monoms()[0] for _ in qmodule]
-            # if the poly has odd degree on some var, but all monomials are even up to permutation,
-            # then the poly is not SOS
-            odd_degree_vars = [i for i in range(nvars) if poly.degree(i) % 2 == 1]
-            for i in odd_degree_vars:
-                for i2 in perm_group.orbit(i):
-                    if any(m[i2] % 2 == 1 for m in qmodule_m):
-                        # odd degree monomial found -> okay
-                        break
-                else:
-                    return True
-    return False
 
 
 class SDPSOSSolver(ProofNode):
@@ -267,7 +235,7 @@ class SDPSOSSolver(ProofNode):
                 poly, problem.ineq_constraints.items(), degree=degree,
                 ineq_constraints_with_trivial=configs['ineq_constraints_with_trivial'],
                 preordering=configs['preordering'],
-                is_homogeneous=self.problem.is_homogeneous,
+                is_homogeneous=symmetry.is_homogeneous,
                 has_unit_relation=has_unit_relation,
                 time_limit=check_time,
             )
@@ -280,25 +248,27 @@ class SDPSOSSolver(ProofNode):
             check_time()
             if lift_degree and not poly_qmodule:
                 continue
-            qmodule_tuples = clear_polys_by_symmetry(qmodule, poly.gens, symmetry)
-            qmodule = [e[0] for e in qmodule_tuples]
             if not qmodule and not eq_constraints and not poly.is_zero:
                 continue
-            # This test concerns f itself. It does not apply to f times
-            # a polynomial whose coefficients are still unknown.
-            if not lift_degree and _is_infeasible(poly, qmodule, eq_constraints, symmetry.perm_group):
+            # Test the full orbits before selecting symmetry representatives.
+            # A variable denominator can change both extremes of the target.
+            if not lift_degree and is_qmodule_infeasible(
+                poly, (p for p, _ in qmodule), eq_constraints, degree,
+                is_homogeneous=symmetry.is_homogeneous, time_limit=check_time,
+            ):
                 continue
 
+            qmodule_tuples = clear_polys_by_symmetry(qmodule, poly.gens, symmetry)
             poly_qmodule_tuples = None
             if poly_qmodule:
                 poly_qmodule_tuples = clear_polys_by_symmetry(poly_qmodule, poly.gens, symmetry)
             if configs["verbose"]:
                 print(f"Degree = {degree}, Lift Degree = {lift_degree}")
                 if poly_qmodule_tuples:
-                    print(f"Numerator Qmodule = {[p.as_expr() for p in qmodule]}")
+                    print(f"Numerator Qmodule = {[p.as_expr() for p, _ in qmodule_tuples]}")
                     print(f"Denominator Qmodule = {[p.as_expr() for p, _ in poly_qmodule_tuples]}")
                 else:
-                    print(f"Qmodule = {[p.as_expr() for p in qmodule]}")
+                    print(f"Qmodule = {[p.as_expr() for p, _ in qmodule_tuples]}")
                 print(f"Ideal   = {[p.as_expr() for p in eq_constraints]}")
             if poly_qmodule_tuples:
                 poly_qmodule_tuples = [(k * -poly, v) for k, v in poly_qmodule_tuples]
