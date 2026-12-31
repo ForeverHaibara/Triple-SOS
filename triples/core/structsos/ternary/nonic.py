@@ -1,6 +1,5 @@
 from typing import TYPE_CHECKING
 
-import sympy as sp
 from sympy import Add, Poly, Rational
 
 from .sextic_symmetric import (
@@ -8,7 +7,7 @@ from .sextic_symmetric import (
     _structsos_sextic_tree,
 )
 from .utils import CommonExpr, align_cyclic_group, inverse_substitution
-from ..utils import rationalize_func, sum_y_exprs
+from ..utils import intervals, rationalize_func, sum_y_exprs
 
 if TYPE_CHECKING:
     from ....utils.expressions import Coeff
@@ -364,10 +363,59 @@ def _structsos_nonic_hexagram_symmetric(coeff: 'Coeff'):
     return solution
 
 
+def _gear_free_vertex(coeff: 'Coeff', z, base, fixed):
+    """Find a shift t of x = 1-v and the weight of the free vertex.
+
+    Write the residual as (X, Y, S) with S = X + Y + r32. By homogeneity
+    we can add lambda times the fixed vertex and normalize only at the end.
+    The fixed vertex alone has already been checked. For fixed t it suffices
+    to try lambda = 0, the three sign boundaries and the quadratic maximum.
+    Substitution gives univariate polynomials of degree at most four in t.
+    """
+    A, B, D = base
+    a, b, d = fixed
+    gen = coeff.gens[0]
+    # Work in the polynomial ring over the original coefficient field.
+    X = coeff.from_list([2*z, A], (gen,)).rep
+    Y = coeff.from_list([2, B], (gen,)).rep
+    S = coeff.from_list([-1, 0, D], (gen,)).rep
+
+    def _ratios():
+        yield X.ring.zero
+        # The sign boundaries of X, Y and S, then the maximum of
+        # (X+a*lambda)*(Y+b*lambda) - (S+d*lambda)**2 if concave.
+        for value, slope in ((X, a), (Y, b), (S, d)):
+            if slope:
+                yield -value / coeff.unwrap(slope)
+        quadratic = a*b - d**2
+        if quadratic < 0:
+            linear = X*coeff.unwrap(b) + Y*coeff.unwrap(a) - S*coeff.unwrap(2*d)
+            yield -linear / coeff.unwrap(2*quadratic)
+
+    for ratio in _ratios():
+        x = X + ratio*coeff.unwrap(a)
+        y = Y + ratio*coeff.unwrap(b)
+        total = S + ratio*coeff.unwrap(d)
+        # On a coordinate boundary the three sign tests suffice.
+        boundaries = [ratio, x, y, total]
+        if x and y and total:
+            boundaries.append(x*y - total**2)
+        polys = [coeff.from_rep(f).as_poly() for f in boundaries if f.degree() > 0]
+        for point in intervals(polys, coeff.domain):
+            lam, r41, r33, h = (coeff.wrap(f.evaluate(0, point)) for f in (ratio, x, y, total))
+            if lam >= 0 and _gear_valid(r41, r33, h):
+                weight = 1 / (1 + lam)
+                return coeff.wrap(point), weight, (weight*r41, weight*r33, weight*h)
+
+
+def _gear_valid(x, y, total):
+    return x >= 0 and y >= 0 and (total >= 0 or x*y >= total**2)
+
+
 def _structsos_nonic_gear(coeff: 'Coeff'):
     """
     Solve problems like
-    s(ac^2(a-b)^4(b-c)^2)-5p(a-b)^2p(a) >= 0
+    `s(ac^2(a-b)^4(b-c)^2)-5p(a-b)^2p(a) >= 0`
 
     There exists a very complicated solution by quadratic form.
     However, there exists much easier solution:
@@ -383,6 +431,24 @@ def _structsos_nonic_gear(coeff: 'Coeff'):
 
     => s(ac2((b(a2-b2+1(ab-ac)+3(bc-ab)))+(((a2c-b2c)-2(a2b-abc)+5(ab2-abc))))2)
 
+    Singular vertices:
+
+    => s(a6b2c+2a5b3c-3a5b2c2-2a5bc3+a5c4+a4b4c-10a4b3c2+10a4b2c3)
+
+    => s(a6b2c+8a5b3c+10a5b2c2+32a5bc3+16a5c4-32a4b4c+16a4b3c2+25a4b2c3-76a3b3c3)
+
+    => s(a6b2c+2a5b3c-5a5b2c2+2a5bc3+a5c4-5a4b4c+13a4b3c2+13a4b2c3-22a3b3c3)
+
+    Mixtures of a free and a fixed vertex:
+
+    => s(8a6b2c+8a5b3c-18a5b2c2+4a5bc3+2a5c4-8a4b4c+a4b3c2+3a4b2c3)
+
+    => s(4a6b2c+4sqrt(2)a5b3c-(2+8sqrt(2))a5b2c2+4a5bc3+2a5c4-(2sqrt(2)+6)a4b4c+6sqrt(2)a4b3c2+(2sqrt(2)+6)a4b2c3-(2sqrt(2)+8)a3b3c3)
+
+    => s(2a6b2c-8a5b3c+14a5b2c2+8a5bc3+2a5c4+2a4b4c-21a4b3c2-5a4b2c3+6a3b3c3)
+
+    => s(8a6b2c+4a5b3c-26a5b2c2+4a5bc3+2a5c4-8a4b4c-17a4b3c2+43a4b2c3-10a3b3c3)
+
     References
     ----------
     [1] https://tieba.baidu.com/p/8457240407
@@ -393,136 +459,150 @@ def _structsos_nonic_gear(coeff: 'Coeff'):
         sol = _structsos_nonic_gear(coeff.reflect())
         return align_cyclic_group(sol, coeff.gens)
 
-    if coeff((4,5,0)) == 0 or coeff((6,2,1)) == 0:
+    c1, c2 = coeff((4,5,0)), coeff((6,2,1))
+    if c1 <= 0 or c2 <= 0:
         return None
 
     a, b, c = coeff.gens
     CyclicSum, CyclicProduct = coeff.cyclic_sum, coeff.cyclic_product
 
-    if True:
-        # First try easy cases
-        # Consider the following:
-        # s(ac^2((b(?(a^2-b^2)+?(ab-ac)+?(bc-ab)))+((?(a^2c-b^2c)+?(a^2b-abc)+?(ab^2-abc))))^2) >= 0
-        # Note that b(ab-ac) and ab^2-abc are equivalent, we can merge two into one.
+    # Normalize the coefficient of a^4 b^5 to 1. For each sign of z,
+    # match the outer coefficients with a cyclic square and choose x
+    # so that the remaining sextic after division by abc is symmetric.
+    c2 = c2 / c1
+    c42, c33, c24 = (coeff(m) / c1 for m in ((5,3,1), (4,4,1), (3,5,1)))
+    c41, c32, c23 = (coeff(m) / c1 for m in ((5,2,2), (4,3,2), (3,4,2)))
 
-        # Coefficients of (a^2-b^2) and (a^2c-b^2c) are determined by the vertices.
-        # Coefficients of (bc-ab) and (ab^2-abc) are determined by the inner hexagon.
-        # Finally we choose proper coefficient of (ab-ac) so that the remaining is symmetric,
-        # which would be easy to handle.
-
-        # First normalize the coefficient so that coeff((4,5,0)) == 1
-        c1, c2, c42, c33, c24 = coeff((4,5,0)), coeff((6,2,1)), coeff((5,3,1)), coeff((4,4,1)), coeff((3,5,1))
-        c41, c32, c23 = coeff((5,2,2)), coeff((4,3,2)), coeff((3,4,2))
-        c2, c42, c33, c24 = c2 / c1, c42 / c1, c33 / c1, c24 / c1
-        c41, c32, c23 = c41 / c1, c32 / c1, c23 / c1
-        if c1 < 0 or c2 < 0:
+    def _vertex(z, remainder):
+        u = 1 - c42 / (2*z)
+        v = c24 / 2 - z
+        # Symmetry requires denominator * x = numerator.
+        numerator = (3*u**2 + 2*u*z - 6*u - 3*v**2 - 6*v*z + 2*v
+                     + c32 - c23 + 10*remainder - 2*z**2 + 2)
+        denominator = 6*(u + v + z - 1)
+        if denominator:
+            x = numerator / denominator
+        elif numerator:
             return None
+        else:
+            # For x = 1-v+t, (r41, r33, total) shifts by (2zt, 2t, -t**2).
+            x = 1 - v
 
-        def _compute_params(z):
-            # We expect that z^2 = c2 in the ideal case. However, when z is rational,
-            # we perturb some s(ab^2c^2(a-b)^4) to make c2_sqrt rational.
-            w = c2 - z**2
-            c41_, c32_, c23_ = c41 + 3*w, c32 + 4*w, c23 - 6*w
-            v = c24 / 2 - z # coeff of (a^2b-abc)
-            u = 1 - c42 / 2 / z # coeff of (bc-ab)
+        r41 = c41 + 3*remainder - (2*u*z + v**2 + 2*v*z - 2*x*z + z**2)
+        r33 = c33 - (u**2 - 2*u - 2*v - 2*x + 1)
+        r32 = c32 + 4*remainder - (
+            -2*u**2 - 2*u*v + 2*u*x - 2*u*z + 4*u + v**2 + 4*v*x
+            + 2*v*z + x**2 + 4*x*z - 2*x - 2
+        )
+        return (z, u, v, x), (r41, r33, r41+r33+r32), not denominator
 
-            frac0, frac1 = -(-3*u**2 - 2*u*z + 6*u + 3*v**2 + 6*v*z - 2*v - (c32_ - c23_) + 2*z**2 - 2), (6*(u + v + z - 1))
-            if frac1 == 0:
-                if frac0 != 0:
-                    x = sp.nan
-                else:
-                    # x = 2 - 2*z - u - v # deprecated
-                    x = 1 - v + sp.sqrt(-u - v + 1)
-                    if not isinstance(x, Rational):
-                        x = 1 - v
-            else:
-                x = frac0 / frac1
-            c41_ = c41_ - (2*u*z + v**2 + 2*v*z - 2*x*z + z**2)
-            c33_ = c33 - (u**2 - 2*u - 2*v - 2*x + 1)
-            c32_ = c32_ - (-2*u**2 - 2*u*v + 2*u*x - 2*u*z + 4*u + v**2 + 4*v*x + 2*v*z + x**2 + 4*x*z - 2*x - 2)
-            return (u,v,x), (c41_, c33_, c32_)
+    def _weights(first, second):
+        # X, Y and S = X+Y+Z are affine in w. Their zeros split
+        # [0,1] into intervals of fixed signs. On S < 0 we also
+        # need X*Y-S**2 >= 0, whose maximum may be interior.
+        x1, y1, h1 = first
+        x2, y2, h = second
+        dx, dy, ds = x1-x2, y1-y2, h1-h
+        for value, slope in ((x2, dx), (y2, dy), (h, ds)):
+            if slope:
+                yield -value/slope
 
-        # linear combination of vertex 1 and 2
+        quadratic = dx*dy - ds**2
+        if quadratic < 0:
+            linear = dx*y2 + x2*dy - 2*h*ds
+            yield -linear/(2*quadratic)
 
-        def _check_valid_weight(vertex1, vertex2, w):
-            if w is sp.nan or (not 0 <= w <= 1):
-                return False
-            # w * vertex1 + (1 - w) * vertex2
-            c41_, c33_, c32_ = [w*vertex1[1][i] + (1-w)*vertex2[1][i] for i in range(3)]
-            if c41_ < 0 or c33_ < 0:
-                return False
-            if c41_ + c33_ + c32_ >= 0 or c41_ * c33_ >= (c41_ + c33_ + c32_)**2:
-                return True
-            return False
+    def _decompose(z):
+        # Account for a rational approximation from below by subtracting
+        # (c2-z**2) * sum_cyc a*b**2*c**2*(a-b)**4.
+        remainder = c2 - z**2
+        if z <= 0 or remainder < 0:
+            return None
+        second = _vertex(-z, remainder)
+        if second is not None and _gear_valid(*second[1]):
+            return [(1, second[0])], second[1], remainder
+        first = _vertex(z, remainder)
+        if first is not None and _gear_valid(*first[1]):
+            return [(1, first[0])], first[1], remainder
 
-        def _search_valid_weight(vertex1, vertex2):
-            if vertex1[0][-1] is sp.nan or vertex2[0][-1] is sp.nan:
-                return None
-            x1, y1, z1 = vertex1[1]
-            x2, y2, z2 = vertex2[1]
-            for w in (Rational(0), Rational(1)):
-                if _check_valid_weight(vertex1, vertex2, w):
-                    return w
+        if first is not None and second is not None:
+            params1, r1, _ = first
+            params2, r2, _ = second
+            for w in _weights(r1, r2):
+                if 0 < w < 1:
+                    residual = tuple(w*x + (1-w)*y for x, y in zip(r1, r2))
+                    if _gear_valid(*residual):
+                        return [(w, params1), (1-w, params2)], residual, remainder
 
-            # X, Y and S = X+Y+Z are affine in w. Their zeros split
-            # [0,1] into intervals of fixed signs. On S < 0 we also
-            # need X*Y-S**2 >= 0, whose maximum may be interior.
-            dx, dy = x1-x2, y1-y2
-            h = x2+y2+z2
-            ds = dx+dy+z1-z2
-            for value, slope in ((x2, dx), (y2, dy), (h, ds)):
-                if slope:
-                    w = -value/slope
-                    if _check_valid_weight(vertex1, vertex2, w):
-                        return w
+        # If both vertices are free, try each with the other at shift zero.
+        for vertex, other in ((first, second), (second, first)):
+            if vertex is None or not vertex[2]:
+                continue
+            (signed_z, u, v, x), base, _ = vertex
+            fixed = other[1] if other is not None else (0, 0, 0)
+            result = _gear_free_vertex(coeff, signed_z, base, fixed)
+            if result is not None:
+                t, weight, residual = result
+                squares = [(weight, (signed_z, u, v, x+t))]
+                if weight != 1:
+                    squares.append((1-weight, other[0]))
+                return squares, residual, remainder
 
-            quadratic = dx*dy - ds**2
-            if quadratic < 0:
-                linear = dx*y2 + x2*dy - 2*h*ds
-                w = -linear/(2*quadratic)
-                if _check_valid_weight(vertex1, vertex2, w):
-                    return w
+    def _search():
+        def _exact_root(square):
+            eq = coeff.from_list([1, 0, -square], (a,)).as_poly()
+            for factor, _ in eq.factor_list()[1]:
+                if factor.degree() == 1:
+                    z = coeff.wrap(-factor.rep.TC() / factor.rep.LC())
+                    if z > 0:
+                        return _decompose(z)
 
-        def _is_valid_z(z):
-            if not (z > 0 and z**2 <= c2):
-                return False
-            vertex1 = _compute_params(z)
-            vertex2 = _compute_params(-z)
-            w = _search_valid_weight(vertex1, vertex2)
-            return (w is not None)
+        # A free vertex requires c24*z = c42, possibly away from sqrt(c2).
+        if c24 and c42:
+            result = _decompose(abs(c42/c24))
+            if result is not None:
+                return result
+        elif not c24 and not c42:
+            # Both denominators vanish. Their common numerator must vanish too.
+            square = (c32 - c23 + 10*c2 - 1) / 9
+            if 0 < square <= c2:
+                result = _exact_root(square)
+                if result is not None:
+                    return result
 
-        eq_z = Poly.from_list([1, 0, -c2], coeff.gens[0])
-        z = rationalize_func(eq_z, _is_valid_z, validation_initial = lambda z: z >= 0, direction = -1)
+        if coeff.domain.is_AlgebraicField:
+            # rationalize_func would perturb even an exact irrational root.
+            result = _exact_root(c2)
+            if result is not None:
+                return result
 
+        def _is_valid_z(t):
+            return _decompose(coeff.convert(t)) is not None
+
+        eq_z = coeff.from_list([1, 0, -c2], (a,)).as_poly()
+        z = rationalize_func(eq_z, _is_valid_z, validation_initial=lambda z: z >= 0, direction=-1)
         if z is not None:
-            vertex1 = _compute_params(z)
-            vertex2 = _compute_params(-z)
-            w = _search_valid_weight(vertex1, vertex2)
-            c41_, c33_, c32_ = [w*vertex1[1][i] + (1-w)*vertex2[1][i] for i in range(3)]
-            hexagram_coeffs_ = {
-                (4,1,1): c41_, (3,3,0): c33_, (3,2,1): c32_, (2,3,1): c32_, (3,1,2): c32_,
-                (2,2,2): (-c41_-c33_-c32_*2)*3 + coeff.poly111()/c1
-            }
-            hexagram_solution = _structsos_sextic_hexagram_symmetric(coeff.from_dict(hexagram_coeffs_))
-            if hexagram_solution is not None:
-                def _get_ker(z, vertex, as_coeff_Mul = True):
-                    u, v, x = vertex[0]
-                    ker = b*(z*(a**2-b**2)+x*(a*b-a*c)+u*(b*c-a*b)) + a**2*c-b**2*c + v*(a**2*b-a*b*c)
-                    if as_coeff_Mul:
-                        ker = ker.expand().together().as_coeff_Mul()
-                    return ker
-                ker1 = _get_ker(z, vertex1)
-                ker2 = _get_ker(-z, vertex2)
-                y = [
-                    ker1[0]**2 * w * c1,
-                    ker2[0]**2 * (1-w) * c1,
-                    (c2 - z**2) * c1,
-                    c1
-                ]
-                exprs = [
-                    CyclicSum(a*c**2*ker1[1]**2),
-                    CyclicSum(a*c**2*ker2[1]**2),
-                    CyclicSum(a*b**2*c**2*(a-b)**4),
-                    hexagram_solution * CyclicProduct(a),
-                ]
-                return sum_y_exprs(y, exprs)
+            return _decompose(coeff.convert(z))
+
+    result = _search()
+    if result is None:
+        return None
+    squares, (r41, r33, total), remainder = result
+    r32 = total - r41 - r33
+    hexagram = coeff.from_dict({
+        (4,1,1): r41, (3,3,0): r33, (3,2,1): r32, (2,3,1): r32, (3,1,2): r32,
+        (2,2,2): coeff.poly111()/c1 - 3*(r41 + r33 + 2*r32)
+    })
+    solution = _structsos_sextic_hexagram_symmetric(hexagram)
+    if solution is None:
+        return None
+
+    weights, exprs = [], []
+    for weight, (z, u, v, x) in squares:
+        ker = b*(z*(a**2-b**2) + x*(a*b-a*c) + u*(b*c-a*b)) + a**2*c-b**2*c + v*(a**2*b-a*b*c)
+        scale, ker = ker.expand().together().as_coeff_Mul()
+        weights.append(c1 * weight * scale**2)
+        exprs.append(CyclicSum(a*c**2*ker**2))
+    weights.extend([c1 * remainder, c1])
+    exprs.extend([CyclicSum(a*b**2*c**2*(a-b)**4), solution * CyclicProduct(a)])
+    return sum_y_exprs(weights, exprs)
