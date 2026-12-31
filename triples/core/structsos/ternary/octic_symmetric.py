@@ -492,34 +492,45 @@ def _octic_lift_pencil(coeff: "Coeff", multipliers, blocks):
     if not norm:
         return
     base = [v/norm for v in space[0]]
+
+    def unpack(entries):
+        values = iter(entries[3:])
+        grams = []
+        for _, basis in blocks:
+            n = len(basis)
+            gram = [[None]*n for _ in range(n)]
+            for i in range(n):
+                for j in range(i+1):
+                    gram[i][j] = gram[j][i] = next(values)
+            grams.append(gram)
+        return grams
+
+    if len(space) == 1:
+        # The caller checks both the multiplier and the constant Gram blocks
+        # by congruence when constructing the certificate.
+        yield base[:3], unpack(base)
+        return
+
     # Parameterize by an actual entry, independent of nullspace scaling.
-    direction = [K.zero]*len(base)
-    if len(space) == 2:
-        scale = space[1][0] + space[1][1]
-        direction = [v-scale*u for u, v in zip(base, space[1])]
-        j = next(i for i, v in enumerate(direction) if v)
-        direction = [v/direction[j] for v in direction]
-        base = [u-base[j]*v for u, v in zip(base, direction)]
+    scale = space[1][0] + space[1][1]
+    direction = [v-scale*u for u, v in zip(base, space[1])]
+    j = next(i for i, v in enumerate(direction) if v)
+    direction = [v/direction[j] for v in direction]
+    base = [u-base[j]*v for u, v in zip(base, direction)]
     t = coeff.from_list([1, 0], (coeff.gens[0],)).rep
-    values = iter(t*v + u for u, v in zip(base, direction))
-    x, y, z = next(values), next(values), next(values)
-    grams = []
+    entries = [t*v + u for u, v in zip(base, direction)]
+    x, y, z = entries[:3]
+    grams = unpack(entries)
     boundaries = [x, y, 4*x*y-z**2]
-    for _, basis in blocks:
-        n = len(basis)
-        gram = [[None]*n for _ in range(n)]
-        for i in range(n):
-            for j in range(i+1):
-                gram[i][j] = gram[j][i] = next(values)
-        grams.append(gram)
+    for gram in grams:
+        n = len(gram)
         if n:
             # A real symmetric Q is PSD iff det(s*I+Q) has nonnegative
             # coefficients. Include isolated feasible roots in the search.
             matrix = DomainMatrix(gram, (n, n), K[t.ring.symbols])
             boundaries.extend((-matrix).charpoly()[1:])
 
-    points = _simple_parameters(coeff, boundaries) if len(space) == 2 else (K.zero,)
-    for point in points:
+    for point in _simple_parameters(coeff, boundaries):
         if all(coeff.wrap(p.evaluate(0, point)) >= 0 for p in boundaries):
             evaluated = [[[p.evaluate(0, point) for p in row]
                             for row in gram] for gram in grams]
@@ -883,6 +894,7 @@ def _solve_octic_symmetric_sqr_axis_cubic(coeff: 'Coeff', u, v, w, z):
     y = -(2*u**2 + 4*u*v - v**2 - 6*v*w - 6*w**2 + 12*w + 4*z**2 - 36)/36,
     ```
     """
+    z = coeff.wrap(z)
     D = u - v + w - 1
     if D == 0:
         return
@@ -954,14 +966,31 @@ def _solve_octic_symmetric_sqr_axis_cubic(coeff: 'Coeff', u, v, w, z):
 
     # 4*h*q - g**2 = (aa*l**2 + bb*l + cc)/K**2.
     aa = 4*H1*Q1 - G1**2
-    if aa == 0:
-        return
     bb = 4*(H1*Q0 + H0*Q1) - 2*G1*G0
-    l = -bb/(2*aa)
+    cc = 4*H0*Q0 - G0**2
 
-    # Use the computed extremal l; do not recompute the intermediate blocks.
+    def candidates():
+        # The second determinant's vertex can miss the first PSD interval.
+        if aa:
+            yield -bb/(2*aa)
+        boundaries = [
+            [-m1**2, 1-2*m0*m1, 1-m0**2],  # 1 + l - m(l)**2
+            [aa, bb, cc], [H1, H0], [Q1, Q0],
+        ]
+        polys = [coeff.from_list(row, (a,)).as_poly() for row in boundaries]
+        for point in intervals(polys, coeff.domain):
+            yield coeff.wrap(point)
+
+    for l in candidates():
+        m = m1*l + m0
+        if (1+l-m**2 >= 0 and (aa*l+bb)*l+cc >= 0
+                and H1*l+H0 >= 0 and Q1*l+Q0 >= 0):
+            break
+    else:
+        return
+
+    # Evaluate the two blocks at the chosen parameter.
     K = 108*A**2
-    m = m1*l + m0
     N1 = (H1*l + H0)/K
     N2 = (G1*l + G0)/K
     N3 = (Q1*l + Q0)/K
@@ -977,7 +1006,7 @@ def _solve_octic_symmetric_sqr_axis_cubic(coeff: 'Coeff', u, v, w, z):
         D*(-12*u - 6*w - 6*z + 42) - 6*I
     ]
     p2 = [
-        coeff.domain.zero,
+        coeff.convert(0),
         3*D,
         D*(-u + w + z - 13) + I,
         D*(-4*u - 2*w - 2*z + 14) - 2*I,
@@ -987,7 +1016,7 @@ def _solve_octic_symmetric_sqr_axis_cubic(coeff: 'Coeff', u, v, w, z):
     ]
 
     def comb_p1_p2(line):
-        c1, c2 = line
+        c1, c2 = map(coeff.convert, line)
         monoms = [(6, 0, 0), (5, 1, 0), (4, 2, 0), (4, 1, 1), (3, 3, 0), (3, 2, 1), (2, 2, 2)]
         dt = dict(zip(monoms, [i*c1 + j*c2 for i, j in zip(p1, p2)]))
         for (i,j,k), val in dt.copy().items():
