@@ -19,6 +19,10 @@ class SOSMomentPoly(AtomSOSElement):
 
     The class is still very experimental.
 
+    Pure moment targets use only pure moment coordinates for coefficient
+    matching. The multipliers may still involve ordinary variables.
+    Set `normalized=True` to impose E(1) = 1. By default E(1) is a formal moment.
+
     Examples
     ---------
 
@@ -38,6 +42,13 @@ class SOSMomentPoly(AtomSOSElement):
         >>> sos.as_solution().solution # doctest: +SKIP
         E((a*E(a*b) - b*E(a**2))**2)
 
+    ### Variance under a normalized expectation
+
+        >>> sos = SOSMomentPoly(E(a**2) - E(a)**2, [a], [1], state_operator=E, normalized=True)
+        >>> _ = sos.solve()
+        >>> sos.as_solution().solution
+        E((a - E(a))**2)
+
     References
     -----------
     [1] Klep, I., Magron, V., & Volčič, J. (2023). Sums of squares certificates for polynomial moment inequalities.
@@ -56,12 +67,13 @@ class SOSMomentPoly(AtomSOSElement):
         num_moments: Optional[int] = None,
         standard_monom: Optional[Callable[[Tuple], Tuple]] = None,
         state_operator: Optional[Callable[['Expr'], 'Expr']] = None,
+        normalized: bool = False,
     ):
         gens = tuple(gens)
         if nvars is not None and nvars != len(gens):
             raise ValueError("nvars must match the number of generators.")
-        as_poly = partial(MixedMomentAlgebra(len(gens), 0, 0, standard_monom=standard_monom).as_poly,
-                     state_operator=state_operator)
+        ring = MixedMomentAlgebra(len(gens), 0, 0, standard_monom=standard_monom, normalized=normalized)
+        as_poly = partial(ring.as_poly, state_operator=state_operator)
         poly = as_poly(poly, gens)
         self.poly = poly
         self.gens = gens
@@ -94,9 +106,10 @@ class SOSMomentPoly(AtomSOSElement):
             and all(_.is_homogeneous for _ in self._ideal.values()) \
             and self.poly.total_degree() == degree
 
+        pure = all(not any(m[0]) for m in self.poly.rep)
         self.algebra = MixedMomentAlgebra(nvars, degree=degree,
                 num_moments=num_moments, is_homogeneous=is_homogeneous,
-                standard_monom=standard_monom)
+                standard_monom=standard_monom, pure=pure, normalized=normalized)
         self._bind_parsed_polys()
 
         if state_operator is not None:
@@ -134,6 +147,16 @@ class SOSMomentPoly(AtomSOSElement):
 
         if state_operator is None:
             state_operator = self._state_operator
+        if self.algebra.normalized and isinstance(state_operator, type):
+            # E(const) = const when E is normalized.
+            op = state_operator
+            def has_ordinary_variable(expr):
+                if isinstance(expr, op):
+                    return False
+                return expr in self.gens or any(has_ordinary_variable(arg) for arg in expr.args)
+            def normalized_state(expr):
+                return op(expr) if has_ordinary_variable(expr) else expr
+            state_operator = normalized_state
 
         solution = sdp_solution_from_decomps(self.poly, decomp, eqspace,
             qmodule          = qmodule,

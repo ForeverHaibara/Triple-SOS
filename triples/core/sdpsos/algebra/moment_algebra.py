@@ -18,8 +18,13 @@ def _identity(m):
     return m
 
 
-def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=_identity):
-    """Enumerate mixed monomials under both degree and moment-count bounds."""
+def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=_identity,
+                       *, pure=False, normalized=False):
+    """Enumerate mixed monomials under both degree and moment-count bounds.
+
+    With pure=True only the zero ordinary head is allowed. With normalized=True
+    omit all powers of the moment of 1. Both options preserve the relative order.
+    """
     monoms = generate_partitions(nvars, degree, equal=False, descending=True)
 
     # Keep ordinary heads intact. Moment factors must use the actual canonical
@@ -33,16 +38,16 @@ def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=_ide
         reduced = sorted(representatives, reverse=True)
     degrees = list(map(sum, reduced))
 
-    rest = {i: [] for i in range(degree + 1)}
-    for m in monoms:
-        rest[sum(m)].append(m)
-    if not hom:
-        # containing monomials with total degree less than `degree`
-        for i in range(1, degree + 1):
-            rest[i].extend(rest[i-1])
+    zero = (0,)*nvars
+    if not pure:
+        rest = [[] for _ in range(degree + 1)]
+        for m in monoms:
+            rest[sum(m)].append(m)
+        if not hom:
+            for i in range(1, degree + 1):
+                rest[i].extend(rest[i-1])
 
     new_monoms = []
-    zero = (0,)*nvars
 
     def emit(d, slots, tail):
         """
@@ -51,11 +56,18 @@ def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=_ide
 
         The ordinary exponent vector beta has nonnegative integer entries
         with |beta| = d if hom is true and |beta| <= d otherwise.
-        The integer q ranges from 0 to slots, the remaining moment count.
+        The integer q ranges from 0 to slots, or is zero under normalization.
         """
-        heads = rest[d]
+        if pure:
+            if hom and d:
+                return
+            heads = (zero,)
+        else:
+            heads = rest[d]
         for r in heads:
             new_monoms.append((r,) + tail)
+        if normalized:
+            return
         for power in range(1, slots + 1):
             factors = ((zero, power),) + tail
             for r in heads:
@@ -171,6 +183,9 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
 
     Note that the `Σ x**m0` should be inserted to the correct position in implementation.
 
+    `pure=True` restricts the indexed coordinates to products of moments.
+    Ordinary variables remain available in the multipliers. With `normalized=True`,
+    Σ(1) = 1 and applying Σ to a pure moment leaves it unchanged.
 
     The `standard_monom` function is used to standardize a pure moment. For example,
     if `Σ` is the complete symmetric sum over the variables, then `Σ(a*b**3*c**2) = Σ(a**3*b**2*c)`.
@@ -178,7 +193,8 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
     a tuple of nvars nonnegative integer exponents. This is not checked.
     """
 
-    def __init__(self, nvars, degree, num_moments, is_homogeneous=True, standard_monom=None):
+    def __init__(self, nvars, degree, num_moments, is_homogeneous=True, standard_monom=None,
+                 *, pure=False, normalized=False):
         if degree < 0:
             raise ValueError("degree must be nonnegative.")
         self.nvars = nvars
@@ -186,23 +202,31 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
         if num_moments < 0:
             raise ValueError("num_moments must be nonnegative.")
         self.num_moments = num_moments
+        self.pure = pure
+        self.normalized = normalized
         self.is_homogeneous = is_homogeneous
         if standard_monom is None:
             standard_monom = _identity
         self.standard_monom = standard_monom
 
         self._dict_monoms, self._inv_monoms = generate_monoms_mm(
-            nvars, degree, num_moments, hom=is_homogeneous, standard_monom=standard_monom)
+            nvars, degree, num_moments, hom=is_homogeneous, standard_monom=standard_monom,
+            pure=pure, normalized=normalized)
 
     def _hashable_content(self):
         # A callable may define value equality or be unhashable. Use its identity.
-        return super()._hashable_content() + (self.num_moments, id(self.standard_monom))
+        return super()._hashable_content() + (
+            self.num_moments, id(self.standard_monom), self.pure, self.normalized)
 
     def _repr_args(self):
         args = super()._repr_args()
         args.append(f"num_moments={self.num_moments}")
         if self.standard_monom is not _identity:
             args.append(f"standard_monom={self.standard_monom!r}")
+        if self.pure:
+            args.append("pure=True")
+        if self.normalized:
+            args.append("normalized=True")
         return args
 
     def gen_monom(self, i: Optional[int]) -> "MONOM":
@@ -224,6 +248,8 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
 
     def s(self, term: "TERM") -> "TERM":
         m, c = term
+        if self.normalized and not any(m[0]):
+            return term
         m0 = self.standard_monom(m[0])
         for i in range(1, len(m)):
             if m[i][0] == m0:
@@ -273,8 +299,36 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
         is_homogeneous = self.is_homogeneous
         degree = self.degree
 
-        _nm = lambda x: sum([mul for m, mul in x[1:]])
-        nm = lambda x: max(map(_nm, x.monoms()), default=0)
+        def count(m):
+            # counts of moments
+            return sum(power for _, power in m[1:])
+
+        def multiplier_basis(generator, power):
+            # A nonzero ordinary head always costs one outer moment. A pure
+            # multiplier avoids that cost only on normalized, pure terms.
+            m = max(map(count, generator.rep), default=0)
+            spare = self.num_moments - m - 1
+            mixed_bound = spare // power
+
+            pure_bound = mixed_bound
+            if self.normalized and not any(any(t[0]) and count(t) == m for t in generator.rep):
+                # Normalized and the generator is pure moment.
+                # E(generator) has the same counts of outer moments as the generator.
+                pure_bound = (spare + 1) // power
+            if pure_bound < 0:
+                return None
+
+            indices, basis = generate_monoms_mm(
+                self.nvars, (degree - generator.total_degree())//power, pure_bound,
+                hom=is_homogeneous, standard_monom=self.standard_monom,
+                pure=mixed_bound < 0, normalized=self.normalized)
+
+            if 0 <= mixed_bound < pure_bound:
+                # Only pure factors can use the last slot. In a Gram cross
+                # term the other factor then has room for the outer moment.
+                basis = [b for b in basis if not any(b[0]) or count(b) <= mixed_bound]
+                indices = {b: j for j, b in enumerate(basis)}
+            return indices, basis
 
         qmodule_bases = {}
         for key, q in qmodule.items():
@@ -285,12 +339,10 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
             if d > degree:
                 qmodule_bases[key] = QModuleBasis(self, q, basis=[])
                 continue
-            m = nm(q)
-            if self.num_moments - 1 - m < 0:
+            result = multiplier_basis(q, 2)
+            if result is None:
                 continue
-            dict_basis, basis = generate_monoms_mm(
-                self.nvars, (degree - d)//2, num_moments=(self.num_moments - 1 - m)//2, hom=is_homogeneous,
-                standard_monom=self.standard_monom)
+            dict_basis, basis = result
             qmodule_bases[key] = QModuleBasis(self, q, basis=basis, dict_basis=dict_basis)
 
         ideal_bases = {}
@@ -302,12 +354,10 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
             if d > degree:
                 ideal_bases[key] = IdealBasis(self, i, basis=[])
                 continue
-            m = nm(i)
-            if self.num_moments - 1 - m < 0:
+            result = multiplier_basis(i, 1)
+            if result is None:
                 continue
-            dict_basis, basis = generate_monoms_mm(
-                self.nvars, (degree - d), num_moments=self.num_moments - 1 - m, hom=is_homogeneous,
-                standard_monom=self.standard_monom)
+            dict_basis, basis = result
             ideal_bases[key] = IdealBasis(self, i, basis=basis, dict_basis=dict_basis)
 
         return qmodule_bases, ideal_bases
