@@ -2,7 +2,7 @@ import pytest
 
 from sympy import (
     EX, QQ, RR, ZZ, Float, Function, Integer, MatrixSymbol, Poly, Rational,
-    S, expand, pi, sin, sqrt, symbols,
+    pi, sin, sqrt, symbols,
 )
 from sympy.combinatorics import Permutation, PermutationGroup, SymmetricGroup
 from sympy.polys.polyerrors import ExactQuotientFailed, GeneratorsError, PolynomialError
@@ -114,7 +114,7 @@ def test_pseudo_poly(algebra_gens):
     algebra, gens = algebra_gens
     x, y, z = gens
     one, mx, my = [algebra.gen_monom(i) for i in (None, 0, 1)]
-    source = {mx: Integer(2), one: Integer(-4), my: S.Zero}
+    source = {mx: Integer(2), one: Integer(-4), my: Integer(0)}
     original = source.copy()
     p = PseudoPoly.from_dict(source, *gens, algebra=algebra)
     q = PseudoPoly.from_dict(source, *gens, algebra=algebra, domain='QQ')
@@ -151,12 +151,12 @@ def test_pseudo_poly(algebra_gens):
     assert zero.terms() == zero.monoms() == zero.coeffs() == []
     assert zero.LC() == 0 and zero.total_degree() == 0
     assert zero.is_homogeneous and zero.is_linear and zero.is_quadratic
-    assert zero.primitive() == (S.Zero, zero)
+    assert zero.primitive() == (Integer(0), zero)
     assert zero.monic().is_zero and zero.monic().domain == QQ
     assert (p + p).as_expr() == 4*x - 8
     assert (-p).as_expr() == 4 - 2*x
-    assert expand((p * p).as_expr()) == expand((2*x - 4)**2)
-    assert expand((p ** 3).as_expr()) == expand((2*x - 4)**3)
+    assert (p * p).as_expr().expand() == ((2*x - 4)**2).expand()
+    assert (p ** 3).as_expr().expand() == ((2*x - 4)**3).expand()
     assert (p ** 0).as_expr() == 1
     with pytest.raises(ValueError):
         p ** -1
@@ -204,7 +204,7 @@ def test_convert_expr_to_pseudo_poly(algebra_gens):
         p = convert(expr)
         assert isinstance(p, PseudoPoly)
         assert p.gens == gens and p.algebra is algebra
-        assert expand(p.as_expr()) == expand(expr)
+        assert p.as_expr().expand() == (expr + Integer(0)).expand()
     assert convert(0).is_zero and convert(0).rep == {}
     assert convert(sin(1)).as_expr() == sin(1)
     assert convert('2').as_expr() == 2
@@ -233,7 +233,7 @@ def test_convert_noncommutative_and_matrix_powers():
     p = algebra.as_poly(x*y - y*x, (x, y))
     assert p.rep == {((0, 1), (1, 1)): ZZ.one, ((1, 1), (0, 1)): -ZZ.one}
     assert p.state() == p
-    assert expand((p ** 2).as_expr()) == expand((x*y - y*x)**2)
+    assert (p ** 2).as_expr().expand() == ((x*y - y*x)**2).expand()
     a, b = MatrixSymbol('A', 2, 2), MatrixSymbol('B', 2, 2)
     matrix_poly = algebra.as_poly((a*b)**2, (a, b))
     assert matrix_poly.rep == {((0, 1), (1, 1), (0, 1), (1, 1)): ZZ.one}
@@ -273,6 +273,28 @@ def test_pseudo_poly_reorder(algebra_gens):
             assert reordered.reorder(*gens) == p
 
 
+def test_custom_moment_generator_order():
+    x, y, z = symbols('x y z')
+    E = Function('E')
+
+    # Only the first two generator positions are interchangeable.
+    def canonical(m):
+        return tuple(sorted(m[:2])) + m[2:]
+
+    algebra = MixedMomentAlgebra(3, 2, 1, standard_monom=canonical)
+    p = algebra.as_poly(x, (x, y, z), state_operator=E)
+    q = algebra.as_poly(E(x) + 2*E(y), (z, y, x), state_operator=E)
+    for operation in (lambda: p + q, lambda: q + p, lambda: p - q, lambda: p * q):
+        with pytest.raises(GeneratorsError):
+            operation()
+    assert q.reorder(y, z, x).reorder(*q.gens) == q
+    # Swapping x and z maps two distinct moments to the same representative.
+    assert q.reorder(*p.gens).as_expr(state_operator=E) == 3*E(y)
+    diff = algebra.as_poly(E(x) - E(y), q.gens, state_operator=E)
+    assert diff.reorder(*p.gens).is_zero
+    assert (q + q).as_expr(state_operator=E) == 2*E(x) + 4*E(y)
+
+
 def test_sos_basis_symmetry(algebra_gens):
     algebra, gens = algebra_gens
     x, y, z = gens
@@ -283,7 +305,7 @@ def test_sos_basis_symmetry(algebra_gens):
         algebra = type(algebra)(3, 3, is_homogeneous=False, symmetry=group)
     else:
         algebra.symmetry = group
-    constant = convert_expr_to_pseudo_poly(algebra, S.One, gens)
+    constant = convert_expr_to_pseudo_poly(algebra, Integer(1), gens)
     monoms = [algebra.gen_monom(i) for i in range(3)]
     assert set(algebra.permute(monoms[0])) == set(monoms)
     basis = QModuleBasis(algebra, constant, monoms)
@@ -308,7 +330,7 @@ def test_sos_basis_symmetry(algebra_gens):
     if isinstance(algebra, PolyRing):
         native = Poly(p.as_expr(), *gens)
         assert {poly.as_expr() for poly in complete_constraints_by_symmetry([native], cyclic_group)} == {
-            expand(expr) for expr in expected_exprs
+            expr.expand() for expr in expected_exprs
         }
 
     symmetric_poly = convert_expr_to_pseudo_poly(algebra, x + y + z, gens)
@@ -336,11 +358,30 @@ def test_sos_basis_symmetry(algebra_gens):
         assert QModuleBasis(algebra, partial, monoms).symmetry.order() == 2
 
 
+def test_binary_operators(algebra_gens):
+    algebra, gens = algebra_gens
+    x, y, z = gens
+
+    # Do not compute when the gens are different.
+    p = convert_expr_to_pseudo_poly(algebra, x, gens)
+    q = convert_expr_to_pseudo_poly(algebra, y/2, (y, z, x))
+    for operation in (lambda: p + q, lambda: p - q, lambda: p*q, lambda: q*p):
+        with pytest.raises(GeneratorsError):
+            operation()
+    q = q.reorder(*gens)
+    for result, expected in [(p + q, x + y/2), (p - q, x - y/2), (p*q, x*y/2), (q*p, y*x/2)]:
+        assert result.as_expr() == expected
+        assert result.domain == QQ
+        _assert_domain_elements(result)
+    assert p.set_domain(ZZ) is p
+    assert p.domain == ZZ and q.domain == QQ
+
+
 def test_commutative_arithmetic_matches_sympy():
     # test PseudoPoly behaves as Poly
     x, y = symbols('x y')
     algebra = PolyRing(2, 4, is_homogeneous=False)
-    exprs = (0, Rational(2, 3), x - 2*y + 1, (x + y)**2, 2*x**3 - y**2)
+    exprs = (Integer(0), Rational(2, 3), x - 2*y + 1, (x + y)**2, 2*x**3 - y**2)
     for expr in exprs:
         p = convert_expr_to_pseudo_poly(algebra, expr, (x, y), domain=QQ)
         reference = Poly(expr, x, y, domain=QQ)
@@ -354,6 +395,6 @@ def test_commutative_arithmetic_matches_sympy():
         assert primitive.as_expr() == expected_primitive.as_expr()
         for other in exprs:
             q = convert_expr_to_pseudo_poly(algebra, other, (x, y), domain=QQ)
-            assert (p + q).as_expr() == expand(expr + other)
-            assert (p - q).as_expr() == expand(expr - other)
-            assert (p * q).as_expr() == expand(expr * other)
+            assert (p + q).as_expr() == (expr + other).expand()
+            assert (p - q).as_expr() == (expr - other).expand()
+            assert (p * q).as_expr() == (expr * other).expand()

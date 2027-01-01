@@ -13,19 +13,24 @@ if TYPE_CHECKING:
     from sympy.combinatorics import Permutation
     from .state_algebra import TERM, MONOM
 
-def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=None):
+
+def _identity(m):
+    return m
+
+
+def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=_identity):
     monoms = generate_partitions(nvars, degree, equal=False, descending=True)
 
-    reduced = []
-    visited = set()
-    for i in range(len(monoms) - 1):
-        # 1, len(monoms) because the constant term must be removed
-        m = standard_monom(monoms[i])
-        if m not in visited:
-            visited.add(m)
-            reduced.append(i)
-
-    d_list = list(map(sum, monoms))
+    # Keep ordinary heads intact. Moment factors must use the actual canonical
+    # values, in the same order as mul() and s(). The moment of 1 has zero
+    # degree, so enumerate its powers separately using the remaining moment count.
+    if standard_monom is _identity or standard_monom is None:
+        reduced = monoms[:-1]
+    else:
+        representatives = {standard_monom(m) for m in monoms}
+        representatives.discard((0,)*nvars)
+        reduced = sorted(representatives, reverse=True)
+    degrees = list(map(sum, reduced))
 
     rest = {i: [] for i in range(degree + 1)}
     for m in monoms:
@@ -35,12 +40,20 @@ def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=None
         for i in range(1, degree + 1):
             rest[i].extend(rest[i-1])
 
+    dict_monoms = {}
     new_monoms = []
+
+    def add_monom(m):
+        # Weighted partitions can repeat. Assign indices in first-seen order.
+        if m not in dict_monoms:
+            dict_monoms[m] = len(new_monoms)
+            new_monoms.append(m)
+
     for k in range(min(num_moments, len(reduced)) + 1):
         # traverse all combinations with exactly k nonzeros
 
-        for comb in combinations(reduced, k):
-            d_comb = [d_list[i] for i in comb]
+        for comb in combinations(range(len(reduced)), k):
+            d_comb = [degrees[i] for i in comb]
             d_rem = degree - sum(d_comb)
             if d_rem < 0:
                 continue
@@ -49,18 +62,16 @@ def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=None
                 if k_rem < 0:
                     continue
                 d_rem2 = d_rem - sum([ei * di for ei, di in zip(extra, d_comb)])
-                tail = tuple([(monoms[ci], di + 1) for ci, di in zip(comb, extra)][::-1])
+                tail = tuple((reduced[i], di + 1) for i, di in zip(comb, extra))[::-1]
 
                 for r in rest[d_rem2]:
-                    new_monoms.append((r,) + tail)
+                    add_monom((r,) + tail)
 
                 for num_zero in range(1, k_rem+1):
                     for r in rest[d_rem2]:
-                        new_monoms.append((r,) + (((0,)*nvars, num_zero),) + tail)
+                        add_monom((r,) + (((0,)*nvars, num_zero),) + tail)
 
-    new_monoms = set(new_monoms)
-    dict_monoms = {m: i for i, m in enumerate(new_monoms)}
-    return dict_monoms, list(new_monoms)
+    return dict_monoms, new_monoms
 
 
 class MixedMomentAlgebra(CommutativeStateAlgebra):
@@ -90,19 +101,36 @@ class MixedMomentAlgebra(CommutativeStateAlgebra):
 
     The `standard_monom` function is used to standardize a pure moment. For example,
     if `Σ` is the complete symmetric sum over the variables, then `Σ(a*b**3*c**2) = Σ(a**3*b**2*c)`.
-    The `standard_monom` should be provided to normalize the moments to a standard form.
+    The caller must provide an idempotent, degree-preserving map returning
+    a tuple of nvars nonnegative integer exponents. This is not checked.
     """
+
     def __init__(self, nvars, degree, num_moments, is_homogeneous=True, standard_monom=None):
+        if degree < 0:
+            raise ValueError("degree must be nonnegative.")
         self.nvars = nvars
         self.degree = degree
+        if num_moments < 0:
+            raise ValueError("num_moments must be nonnegative.")
         self.num_moments = num_moments
         self.is_homogeneous = is_homogeneous
         if standard_monom is None:
-            standard_monom = lambda x: x
+            standard_monom = _identity
         self.standard_monom = standard_monom
 
         self._dict_monoms, self._inv_monoms = generate_monoms_mm(
             nvars, degree, num_moments, hom=is_homogeneous, standard_monom=standard_monom)
+
+    def _hashable_content(self):
+        # A callable may define value equality or be unhashable. Use its identity.
+        return super()._hashable_content() + (self.num_moments, id(self.standard_monom))
+
+    def _repr_args(self):
+        args = super()._repr_args()
+        args.append(f"num_moments={self.num_moments}")
+        if self.standard_monom is not _identity:
+            args.append(f"standard_monom={self.standard_monom!r}")
+        return args
 
     def gen_monom(self, i: Optional[int]) -> "MONOM":
         if i is None:

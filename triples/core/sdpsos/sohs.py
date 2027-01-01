@@ -45,7 +45,8 @@ class SOHSPoly(AtomSOSElement):
     if X' = X. Only symmetric matrices have definitions for "positive semidefinite".
 
     The class takes in an expression that is symmetric (or hermitian), and assumes
-    all given symbols are symmetric (or hermitian).
+    all given symbols are symmetric (or hermitian). The target and quadratic
+    module generators must be self-adjoint over real coefficients.
 
 
     Examples
@@ -83,6 +84,8 @@ class SOHSPoly(AtomSOSElement):
         (1 + adjoint(X) + adjoint(Y)**2)*(1 + X + Y**2) + adjoint(Y)*adjoint(X)*X*Y
 
     """
+    CHECK_ADJOINT = True
+
     def __init__(self,
         poly: Union["Expr", "Poly"],
         gens: Tuple["Symbol",...],
@@ -92,7 +95,8 @@ class SOHSPoly(AtomSOSElement):
         symmetry: Optional[Dict["Symbol", int]] = None,
     ):
         gens = tuple(gens)
-        as_poly = NCPolyRing(len(gens), 0, symmetry=symmetry).as_poly
+        ring = NCPolyRing(len(gens), 0, symmetry=symmetry)
+        as_poly = ring.as_poly
         poly = as_poly(poly, gens)
         self.poly = poly
         self.gens = gens
@@ -106,14 +110,19 @@ class SOHSPoly(AtomSOSElement):
         self._qmodule = {k: as_poly(v, gens) for k, v in qmodule.items()}
         self._ideal = {k: as_poly(v, gens) for k, v in ideal.items()}
 
+        if self.CHECK_ADJOINT:
+            if not ring.is_self_adjoint(poly):
+                raise ValueError("The SOHS target must be self-adjoint with real coefficients.")
+            for key, g in self._qmodule.items():
+                if not ring.is_self_adjoint(g):
+                    raise ValueError(f"SOHS generator {key} must be self-adjoint with real coefficients.")
+
         if degree is None:
             # degree = max([self.poly] + list(self._qmodule.values()) + list(self._ideal.values()),
             #                 key=lambda _: _.total_degree()).total_degree()
             degree = self.poly.total_degree()
         else:
             degree = int(degree)
-            if degree < 0 or degree < self.poly.total_degree():
-                raise ValueError("The degree should be nonnegative and no smaller than the total degree of the polynomial.")
 
         is_homogeneous = self.poly.is_homogeneous \
             and all(_.is_homogeneous for _ in self._qmodule.values()) \
@@ -121,6 +130,7 @@ class SOHSPoly(AtomSOSElement):
             and self.poly.total_degree() == degree
         self.algebra = NCPolyRing(len(poly.gens), degree=degree,
             is_homogeneous=is_homogeneous, symmetry=symmetry)
+        self._bind_parsed_polys()
 
     def as_solution(
         self,

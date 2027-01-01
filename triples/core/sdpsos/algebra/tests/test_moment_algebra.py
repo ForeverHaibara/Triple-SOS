@@ -1,7 +1,24 @@
 from sympy import Function, ZZ, expand, symbols
 from sympy.combinatorics import Permutation
 
-from ..moment_algebra import MixedMomentAlgebra
+from ..moment_algebra import MixedMomentAlgebra, generate_monoms_mm
+
+
+def test_generate_monoms_mm():
+    # Degree two with at most two factors, including powers of the moment of 1.
+    expected = [
+        ((2,),),
+        ((2,), ((0,), 1)),
+        ((2,), ((0,), 2)),
+        ((0,), ((2,), 1)),
+        ((0,), ((0,), 1), ((2,), 1)),
+        ((1,), ((1,), 1)),
+        ((1,), ((0,), 1), ((1,), 1)),
+        ((0,), ((1,), 2)),
+    ]
+    indices, basis = generate_monoms_mm(1, 2, 2, standard_monom=None)
+    assert basis == expected
+    assert indices == {m: i for i, m in enumerate(expected)}
 
 
 def test_moment_algebra_monom_standardization():
@@ -23,7 +40,6 @@ def test_moment_algebra_monom_standardization():
     p = algebra.as_poly(x*state(x)*state(y), (x, y, z), state_operator=state)
     permuted = algebra.permute_monom(p.monoms()[0], cycle)
     assert permuted == ((0, 0, 1), ((0, 0, 1), 2))
-
 
     algebra = MixedMomentAlgebra(2, 3, 3, is_homogeneous=False)
 

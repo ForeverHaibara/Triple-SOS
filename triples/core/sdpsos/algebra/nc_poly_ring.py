@@ -55,6 +55,8 @@ class NCPolyRing(StateAlgebra):
     and define the relation `a*a^{-1}=a^{-1}*a=1`.
     """
     def __init__(self, nvars, degree, is_homogeneous=True, symmetry=None):
+        if degree < 0:
+            raise ValueError("degree must be nonnegative.")
         self.nvars = nvars
         self.degree = degree
         self.is_homogeneous = is_homogeneous
@@ -63,6 +65,16 @@ class NCPolyRing(StateAlgebra):
         self._dict_monoms, self._inv_monoms = generate_monoms_nc(
             nvars, degree, hom=is_homogeneous
         )
+
+    def is_self_adjoint(self, poly) -> bool:
+        """Real coefficients and self-adjoint letters, as assumed by adjoint()."""
+        rep = poly.rep
+        dom = rep.dom
+        if not (dom.is_ZZ or dom.is_QQ or dom.is_RR
+                or (dom.is_AlgebraicField and dom.ext.is_real is True)):
+            if any(c.is_commutative is not True or c.is_real is False for c in poly.coeffs()):
+                return False
+        return all(rep.get(m[::-1]) == c for m, c in rep.items())
 
     def s(self, term: "TERM") -> "TERM":
         return term

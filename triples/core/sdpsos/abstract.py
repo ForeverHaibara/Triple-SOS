@@ -65,6 +65,8 @@ class SOSEquationSystem:
                 rep = {k+offset: v for k, v in rep.items()}
             return rep_matrix_from_dict(rep, (rhs.shape[0], m.shape[1]), m._rep.domain)
         for arg in args:
+            if psd_eqs.keys() & arg.psd_eqs.keys() or linear_eqs.keys() & arg.linear_eqs.keys():
+                raise ValueError("Duplicate block keys in joint SOS system.")
             psd_eqs.update(OrderedDict(
                 ((key, _add_offset_to_row(value, offset)) for key, value in arg.psd_eqs.items())))
             linear_eqs.update(OrderedDict(
@@ -73,18 +75,29 @@ class SOSEquationSystem:
 
 
         psd_offset = 0
-        lin_offset = 0
+        # The global order is [all Gram blocks, all ideal blocks, shared parameters].
+        lin_offset = sum(m.cols for m in psd_eqs.values())
         equal_entries = []
         for i in range(len(args)):
             psd_size = sum(value.shape[1] for key, value in args[i].psd_eqs.items())
             lin_size = sum(value.shape[1] for key, value in args[i].linear_eqs.items())
-            equal_entries += [[x + psd_offset if x < psd_size else x + lin_offset for x in y]
+            equal_entries += [[x + psd_offset if x < psd_size else x - psd_size + lin_offset for x in y]
                                 for y in args[i].equal_entries]
             psd_offset += psd_size
             lin_offset += lin_size
 
         return SOSEquationSystem(rhs, psd_eqs=psd_eqs, linear_eqs=linear_eqs,
                 parameter_eq=parameter_eq, equal_entries=equal_entries)
+
+    def split_linear_space(self, x0, space):
+        """Recover ideal multipliers and the shared parameters after Gram elimination."""
+        ideals: Dict[Any, Dict[Any, Tuple[Matrix, Matrix]]] = {}
+        offset = 0
+        for (sos, key), block in self.linear_eqs.items():
+            end = offset + block.cols
+            ideals.setdefault(sos, {})[key] = (x0[offset:end,:], space[offset:end,:])
+            offset = end
+        return ideals, (x0[offset:,:], space[offset:,:])
 
 
 class SOSElement:
@@ -297,7 +310,16 @@ class AtomSOSElement(SOSElement):
     AtomSOSElement is equipped with `._get_equation_system` method to build the
     equation system and the system will be solved in `.construct` method to form the SDP
     problem.
+
+    ### Class Variables
+
+    * `CHECK_CONTAINS` checks that the target and its parameter coefficients
+      can be represented in the selected space when building equations.
+      Disabling it permits projection and the certificate can then describe
+      a different polynomial.
     """
+    CHECK_CONTAINS = True
+
     poly: 'Poly'
     algebra: 'StateAlgebra'
     _qmodule_bases: Dict[Any, 'SOSBasis'] = None
@@ -306,6 +328,15 @@ class AtomSOSElement(SOSElement):
     _ideal: Dict[Any, 'Poly'] = None
     _ideal_space: Dict[Any, Tuple[Matrix, Matrix]] = None
 
+    def _bind_parsed_polys(self):
+        """Replace the temporary degree-zero algebra after inferring truncation."""
+        def bind(poly):
+            return poly.per(type(poly.rep)(self.algebra, poly.domain, poly.rep))
+
+        self.poly = bind(self.poly)
+        self._qmodule = {k: bind(p) for k, p in self._qmodule.items()}
+        self._ideal = {k: bind(p) for k, p in self._ideal.items()}
+
     def _get_parameters(self) -> List['Symbol']:
         return list(self.poly.free_symbols - set(self.poly.gens))
 
@@ -313,7 +344,7 @@ class AtomSOSElement(SOSElement):
         arraylize = self.algebra.arraylize
         # no-parameter case should be handled separately
         if len(parameters) == 0:
-            rhs = arraylize(self.poly)
+            rhs = arraylize(self.poly, strict=self.CHECK_CONTAINS)
             return rhs, Matrix.zeros(rhs.shape[0], 0)
 
         gens = self.poly.gens
@@ -331,10 +362,10 @@ class AtomSOSElement(SOSElement):
             onehot[i] = 0
         poly = poly.coeff_monomial(tuple(onehot)).as_poly(gens)
 
-        rhs = arraylize(poly)
+        rhs = arraylize(poly, strict=self.CHECK_CONTAINS)
 
         # it is important to flip the sign
-        eq = -Matrix.hstack(*[arraylize(coeff) for coeff in coeff_of_params])
+        eq = -Matrix.hstack(*[arraylize(coeff, strict=self.CHECK_CONTAINS) for coeff in coeff_of_params])
         return rhs, eq
 
     def _post_construct(self,
@@ -364,6 +395,7 @@ class AtomSOSElement(SOSElement):
 
 
     def _get_equation_system(self, parameters: List['Symbol']=[], domain=None) -> SOSEquationSystem:
+        rhs, parameter_eq = self._get_parameter_eq(parameters)
         if self._qmodule_bases is None or self._ideal_bases is None:
             # infer default bases if not given
             self._qmodule_bases, self._ideal_bases = self.algebra.infer_bases(
@@ -375,7 +407,6 @@ class AtomSOSElement(SOSElement):
         # for i in self._ideal_bases.values():
         #     domain = domain.unify(i.ideal.domain)
 
-        rhs, parameter_eq = self._get_parameter_eq(parameters)
         qmodule_eqs = {k: b.localizing_matrix(domain) for k, b in self._qmodule_bases.items()}
         ideal_eqs = {k: b.localizing_matrix(domain) for k, b in self._ideal_bases.items()}
 
@@ -440,13 +471,9 @@ class AtomSOSElement(SOSElement):
         ######################################################################
         self._sdp = sdp
 
-        offset = 0
-        self._ideal_space = {}
-        for key, b in self._ideal_bases.items():
-            self._ideal_space[key] = (x0[offset:offset+len(b),:], space[offset:offset+len(b),:])
-            offset += len(b)
         self._parameters = list(parameters)
-        self._parameter_space = (x0[offset:,:], space[offset:,:])
+        ideals, self._parameter_space = eqs.split_linear_space(x0, space)
+        self._ideal_space = ideals.get(self, {})
         time_limit()
         self._post_construct(wedderburn=wedderburn, verbose=verbose, time_limit=time_limit)
 
@@ -598,12 +625,8 @@ class JointSOSElement(SOSElement):
         ######################################################################
         self._sdp = sdp
 
-        offset = 0
-        for _, b in eqs.linear_eqs.items():
-            offset += len(b)
         self._parameters = list(parameters)
-        self._parameter_space = (x0[offset:,:], space[offset:,:])
-
+        ideals, self._parameter_space = eqs.split_linear_space(x0, space)
 
         # also write the info to children
         def recur_write(sos):
@@ -614,12 +637,8 @@ class JointSOSElement(SOSElement):
                 for child in sos.sos_elements:
                     recur_write(child)
             elif isinstance(sos, AtomSOSElement):
-                sos._ideal_space = {}
+                sos._ideal_space = ideals.get(sos, {})
         recur_write(self)
-
-        offset = 0
-        for (sos, key), b in eqs.linear_eqs.items():
-            sos._ideal_space[key] = (x0[offset:offset+len(b),:], space[offset:offset+len(b),:])
 
         self._post_construct(wedderburn=wedderburn, verbose=verbose, time_limit=time_limit)
         if verbose:

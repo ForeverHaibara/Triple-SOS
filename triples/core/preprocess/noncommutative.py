@@ -67,10 +67,10 @@ class SolveNCPSD(TransformNode):
             return
 
         from ..sdpsos.sohs import SOHSPoly
-        sohs = SOHSPoly(expr, problem.free_symbols, [Integer(1)] + list(ineqs))
         verbose = configs["verbose"]
         time0 = perf_counter()
         try:
+            sohs = SOHSPoly(expr, problem.free_symbols, [Integer(1)] + list(ineqs))
             sdp_sol = sohs.solve(verbose=verbose,
                        time_limit=configs["time_limit"])
 

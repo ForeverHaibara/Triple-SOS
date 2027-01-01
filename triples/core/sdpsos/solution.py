@@ -9,7 +9,6 @@ from ..solution import Solution
 from ...sdp.arithmetic import is_numerical_mat
 
 if TYPE_CHECKING:
-    from sympy import Symbol
     from sympy.combinatorics.perm_groups import PermutationGroup
     from sympy.matrices import MutableDenseMatrix as Matrix
     from .algebra import SOSBasis, QModuleBasis, IdealBasis
@@ -18,7 +17,7 @@ if TYPE_CHECKING:
 def _invarraylize(
     basis: 'SOSBasis',
     vec: 'Matrix',
-    gens: Tuple['Symbol', ...]
+    gens: Tuple[Expr, ...]
 ) -> Union[Poly, PseudoPoly]:
     """
     Transform a vector to the polynomial form given a basis.
@@ -118,7 +117,7 @@ def cyc_sum_poly(
 
 
 def sdp_solution_from_decomps(
-    poly: Poly,
+    poly: Union[Poly, PseudoPoly],
     decompositions: Dict[Any, Tuple['Matrix', 'Matrix']],
     eqspace: Dict[Any, 'Matrix'],
     qmodule: Dict[Any, Expr],
@@ -162,7 +161,7 @@ def sdp_solution_from_decomps(
 
 def _get_ideal_expr(
     eqspace: Dict[Any, 'Matrix'],
-    gens: List['Symbol'],
+    gens: Tuple[Expr, ...],
     ideal: Dict[Any, Expr],
     ideal_bases: Dict[Any, 'IdealBasis'],
     *,
@@ -209,7 +208,7 @@ def compute_cyc_sum_of_squares(
 
 def _get_qmodule_expr(
     decompositions: Dict[Any, Tuple['Matrix', 'Matrix']],
-    gens: List['Symbol'],
+    gens: Tuple[Expr, ...],
     qmodule: Dict[Any, Expr],
     qmodule_bases: Dict[Any, 'QModuleBasis'],
     *,
