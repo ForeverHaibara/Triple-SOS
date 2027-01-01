@@ -60,17 +60,11 @@ class SolveNCPSD(TransformNode):
         ineqs = problem.ineq_constraints
         eqs = problem.eq_constraints
 
-        if eqs:
-            # not implemented
-            self.state = -1
-            self.finished = True
-            return
-
         from ..sdpsos.sohs import SOHSPoly
         verbose = configs["verbose"]
         time0 = perf_counter()
         try:
-            sohs = SOHSPoly(expr, problem.free_symbols, [Integer(1)] + list(ineqs))
+            sohs = SOHSPoly(expr, problem.free_symbols, [Integer(1)] + list(ineqs), ideal=list(eqs))
             sdp_sol = sohs.solve(verbose=verbose,
                        time_limit=configs["time_limit"])
 
@@ -83,7 +77,7 @@ class SolveNCPSD(TransformNode):
                 self._as_solution(
                     sohs,
                     qmodule=dict(enumerate([Integer(1)] + list(ineqs.values()))),
-                    ideal=None,
+                    ideal=dict(enumerate(eqs.values())),
                     configs=configs
                 )
                 return

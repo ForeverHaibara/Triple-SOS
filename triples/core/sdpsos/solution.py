@@ -4,7 +4,7 @@ from typing import List, Tuple, Dict, Optional, Callable, Any, Union, TYPE_CHECK
 import numpy as np
 from sympy import Poly, Expr, Integer, Add, Mul
 
-from .algebra import PolyRing, PseudoSMP, PseudoPoly
+from .algebra import PolyRing, PseudoSMP, PseudoPoly, TwoSidedIdealBasis
 from ..solution import Solution
 from ...sdp.arithmetic import is_numerical_mat
 
@@ -171,7 +171,19 @@ def _get_ideal_expr(
     ideal_exprs = []
     for key, vec in eqspace.items():
         expr = _as_expr(ideal[key], state_operator=state_operator)
-        vec = _as_expr(_invarraylize(ideal_bases[key], vec, gens), state_operator=state_operator)
+        basis = ideal_bases[key]
+        if isinstance(basis, TwoSidedIdealBasis):
+            def word(m):
+                return Mul(*(gens[i]**k for i, k in m))
+
+            adj = None
+            for (i, _), c in vec.todok().items():
+                u, star, v = basis._basis[i]
+                if star and adj is None:
+                    adj = adjoint_operator(expr) if adjoint_operator else basis.ideal.adjoint().as_expr()
+                ideal_exprs.append(c * word(u) * (adj if star else expr) * word(v))
+            continue
+        vec = _as_expr(_invarraylize(basis, vec, gens), state_operator=state_operator)
         ideal_exprs.append(vec * expr.together())
     if state_operator is not None:
         ideal_exprs = [state_operator(x) for x in ideal_exprs]

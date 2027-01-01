@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 def DEFAULT_ADJOINT(x):
     if x.is_Mul:
-        return x.func(*x.args[::-1])
+        return x.func(*(DEFAULT_ADJOINT(arg) for arg in reversed(x.args)))
     elif x.is_Atom:
         return x
     return x.func(*(DEFAULT_ADJOINT(arg) for arg in x.args))
@@ -47,6 +47,9 @@ class SOHSPoly(AtomSOSElement):
     The class takes in an expression that is symmetric (or hermitian), and assumes
     all given symbols are symmetric (or hermitian). The target and quadratic
     module generators must be self-adjoint over real coefficients.
+    Each real-coefficient equality h = 0 in ideal contributes arbitrary linear
+    combinations of u*h*v and u*h'*v up to the degree bound. For homogeneous
+    problems only products of exactly the target degree are needed.
 
 
     Examples
@@ -116,6 +119,9 @@ class SOHSPoly(AtomSOSElement):
             for key, g in self._qmodule.items():
                 if not ring.is_self_adjoint(g):
                     raise ValueError(f"SOHS generator {key} must be self-adjoint with real coefficients.")
+            for key, h in self._ideal.items():
+                if not ring.has_real_coefficients(h):
+                    raise ValueError(f"SOHS equality {key} must have real coefficients.")
 
         if degree is None:
             # degree = max([self.poly] + list(self._qmodule.values()) + list(self._ideal.values()),
@@ -161,7 +167,11 @@ class SOHSPoly(AtomSOSElement):
         if not isinstance(ideal, dict):
             ideal = dict(enumerate(ideal))
 
-        eqspace = {eq: x + space * self.sdp.y for eq, (x, space) in self._ideal_space.items()}
+        # With no PSD blocks, free directions among dependent ideal columns
+        # are absent from y. The particular solution already suffices.
+        y = self.sdp.y
+        eqspace = {eq: x + space * y if y.rows else x
+                   for eq, (x, space) in self._ideal_space.items()}
 
         solution = sdp_solution_from_decomps(self.poly, decomp, eqspace,
             qmodule          = qmodule,
