@@ -1,3 +1,6 @@
+from collections import Counter
+from itertools import combinations_with_replacement, product
+
 from sympy import Function, ZZ, expand, symbols
 from sympy.combinatorics import Permutation
 
@@ -19,6 +22,32 @@ def test_generate_monoms_mm():
     indices, basis = generate_monoms_mm(1, 2, 2, standard_monom=None)
     assert basis == expected
     assert indices == {m: i for i, m in enumerate(expected)}
+
+
+    # Compare the algorithm to a naive implementation.
+    # Multiple distinct factors can collapse to a single canonical representative.
+    def canonical(m):
+        return tuple(sorted(m))
+
+    for degree, limit, hom, standard in product(
+            (0, 4), (0, 1, 3, 5), (True, False), (None, canonical)):
+        heads = [m for m in product(range(degree + 1), repeat=2) if sum(m) <= degree]
+        letters = {standard(m) if standard else m for m in heads}
+        expected = set()
+        for k in range(limit + 1):
+            for factors in combinations_with_replacement(letters, k):
+                remaining = degree - sum(map(sum, factors))
+                if remaining < 0:
+                    continue
+                tail = tuple(sorted(Counter(factors).items()))
+                for head in heads:
+                    if sum(head) == remaining or (not hom and sum(head) < remaining):
+                        expected.add((head,) + tail)
+
+        indices, basis = generate_monoms_mm(2, degree, limit, hom, standard)
+        assert set(basis) == expected
+        assert len(basis) == len(indices) == len(expected)
+        assert all(indices[m] == i for i, m in enumerate(basis))
 
 
 def test_moment_algebra_monom_standardization():

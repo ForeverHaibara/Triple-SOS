@@ -1,4 +1,4 @@
-from itertools import combinations
+from bisect import bisect_left
 from typing import Dict, Any, Optional, Callable, TYPE_CHECKING
 
 from sympy import Add, Mul
@@ -19,6 +19,7 @@ def _identity(m):
 
 
 def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=_identity):
+    """Enumerate mixed monomials under both degree and moment-count bounds."""
     monoms = generate_partitions(nvars, degree, equal=False, descending=True)
 
     # Keep ordinary heads intact. Moment factors must use the actual canonical
@@ -40,38 +41,110 @@ def generate_monoms_mm(nvars, degree, num_moments, hom=True, standard_monom=_ide
         for i in range(1, degree + 1):
             rest[i].extend(rest[i-1])
 
-    dict_monoms = {}
     new_monoms = []
+    zero = (0,)*nvars
 
-    def add_monom(m):
-        # Weighted partitions can repeat. Assign indices in first-seen order.
-        if m not in dict_monoms:
-            dict_monoms[m] = len(new_monoms)
-            new_monoms.append(m)
+    def emit(d, slots, tail):
+        """
+        Append all monomials x^beta * S(1)^q * T, where tail encodes the
+        fixed product T of positive-degree moments with their powers.
 
-    for k in range(min(num_moments, len(reduced)) + 1):
-        # traverse all combinations with exactly k nonzeros
+        The ordinary exponent vector beta has nonnegative integer entries
+        with |beta| = d if hom is true and |beta| <= d otherwise.
+        The integer q ranges from 0 to slots, the remaining moment count.
+        """
+        heads = rest[d]
+        for r in heads:
+            new_monoms.append((r,) + tail)
+        for power in range(1, slots + 1):
+            factors = ((zero, power),) + tail
+            for r in heads:
+                new_monoms.append((r,) + factors)
 
-        for comb in combinations(range(len(reduced)), k):
-            d_comb = [degrees[i] for i in comb]
-            d_rem = degree - sum(d_comb)
-            if d_rem < 0:
-                continue
-            for extra in generate_partitions(d_comb, d_rem):
-                k_rem = (num_moments - k) - sum(extra)
-                if k_rem < 0:
-                    continue
-                d_rem2 = d_rem - sum([ei * di for ei, di in zip(extra, d_comb)])
-                tail = tuple((reduced[i], di + 1) for i, di in zip(comb, extra))[::-1]
+    emit(degree, num_moments, ())
+    # Single-factor powers historically appear in increasing order.
+    if num_moments:
+        for m, weight in zip(reduced, degrees):
+            for power in range(1, min(num_moments, degree // weight) + 1):
+                emit(degree - power*weight, num_moments - power, ((m, power),))
 
-                for r in rest[d_rem2]:
-                    add_monom((r,) + tail)
+    max_count = min(degree, num_moments, len(reduced))
+    if max_count < 2:
+        return {m: i for i, m in enumerate(new_monoms)}, new_monoms
 
-                for num_zero in range(1, k_rem+1):
-                    for r in rest[d_rem2]:
-                        add_monom((r,) + (((0,)*nvars, num_zero),) + tail)
+    # Keep the original lexicographic order of distinct factors. A table of
+    # affordable indices lets us skip overweight factors without reordering.
+    eligible = [[] for _ in range(degree)]
+    """
+    For 0 <= d < degree, eligible[d] is the increasing list of all indices
+    i such that |reduced[i]| <= d. Index i denotes the moment S(x^alpha)
+    with alpha = reduced[i] and |alpha| the sum of its exponents.
+    """
+    for i, weight in enumerate(degrees):
+        for d in range(weight, degree):
+            eligible[d].append(i)
 
-    return dict_monoms, new_monoms
+    support = []
+
+    def powers(pos, d, slots, tail):
+        """
+        Append all basis monomials with the fixed moment support given by
+        M_j = S(x^alpha_j), where alpha_j = reduced[support[j]].
+
+        For j < pos, tail encodes the final powers of M_j. For j >= pos,
+        one copy of each M_j is already accounted for. The remaining degree
+        d and moment count slots allow powers 1 + e_j for all nonnegative
+        integers e_j satisfying (with both sums over j >= pos)
+        ```
+            sum(|alpha_j| * e_j) <= d  and  sum(e_j) <= slots.
+        ```
+        Each choice includes all ordinary heads and powers of S(1) allowed
+        by the unused degree and moment count under the homogeneity constraint.
+        """
+        # One copy of each factor has already been paid for. Enumerate only
+        # the extra copies, in descending lexicographic order.
+        i = support[pos]
+        weight = degrees[i]
+        for extra in range(min(slots, d // weight), -1, -1):
+            factors = ((reduced[i], extra + 1),) + tail
+            if pos + 1 == len(support):
+                emit(d - extra*weight, slots - extra, factors)
+            else:
+                powers(pos + 1, d - extra*weight, slots - extra, factors)
+
+    def choose(start, count, d):
+        """
+        Append all basis monomials whose positive-degree moment support
+        extends the current support by exactly count distinct indices
+        ```
+            start <= i_1 < ... < i_count < len(reduced),
+            |reduced[i_1]| + ... + |reduced[i_count]| <= d.
+        ```
+        Index i denotes S(x^alpha) with alpha = reduced[i]. Here d is the
+        degree left after accounting for one copy of each moment already
+        in support. Include all positive powers of the selected moments,
+        ordinary heads and powers of S(1) satisfying the original degree,
+        homogeneity and num_moments constraints.
+        """
+        # Recursively enumerate the monomials.
+        # Reserve at least one degree for each subsequent distinct factor.
+        candidates = eligible[d - count + 1]
+        for j in range(bisect_left(candidates, start), len(candidates)):
+            i = candidates[j]
+            support.append(i)
+            if count == 1:
+                powers(0, d - degrees[i], num_moments - len(support), ())
+            else:
+                # Recursion.
+                choose(i + 1, count - 1, d - degrees[i])
+            support.pop()
+
+    for count in range(2, max_count + 1):
+        choose(0, count, degree)
+
+    # Break the recursive closures so they don't retain the basis until GC.
+    choose = powers = None
+    return {m: i for i, m in enumerate(new_monoms)}, new_monoms
 
 
 class MixedMomentAlgebra(CommutativeStateAlgebra):
