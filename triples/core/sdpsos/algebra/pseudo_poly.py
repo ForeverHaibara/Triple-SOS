@@ -1,6 +1,6 @@
 from collections import defaultdict
 from operator import index
-from typing import List, Any, TYPE_CHECKING
+from typing import List, Tuple, Any, TYPE_CHECKING
 
 from sympy import Basic, Integer, default_sort_key, sympify
 from sympy.polys.constructor import construct_domain
@@ -18,6 +18,7 @@ class PseudoPoly(Basic):
     Polynomials on general algebra. It provides some interfaces similar to :class:`sympy.Poly`.
     """
     rep: "PseudoSMP"
+    gens: Tuple["Expr", ...]
 
     @classmethod
     def new(cls, rep, *gens):
@@ -45,6 +46,8 @@ class PseudoPoly(Basic):
     def get_domain(f):
         return f.rep.dom
     def set_domain(f, dom):
+        if dom == f.domain:
+            return f
         rep = f.rep.convert(dom)
         return f.new(rep, *f.gens)
     def to_field(f):
@@ -127,35 +130,69 @@ class PseudoPoly(Basic):
 
         return cls.new(PseudoSMP(algebra, domain, rep), *gens)
 
+    def _unify(p1, p2):
+        """Require identical generator order and equal algebras, then unify domains."""
+        if p1.gens != p2.gens:
+            raise GeneratorsError("Pseudo-polynomials must have identical generators in the same order.")
+        a, b = p1.rep, p2.rep
+        if a.algebra != b.algebra:
+            raise ValueError("Pseudo-polynomials must have the same algebra.")
+        if a.dom is b.dom or a.dom == b.dom:
+            return a, b
+        dom = a.dom.unify(b.dom)
+        return a.convert(dom), b.convert(dom)
+
     def __add__(p1, p2):
-        return p1.per(p1.rep + p2.rep)
+        a, b = p1._unify(p2)
+        return p1.per(a + b)
     def __sub__(p1, p2):
-        return p1.per(p1.rep - p2.rep)
+        a, b = p1._unify(p2)
+        return p1.per(a - b)
     def __neg__(p1):
         return p1.per(-p1.rep)
     def __mul__(p1, p2):
-        return p1.per(p1.rep * p2.rep)
+        a, b = p1._unify(p2)
+        return p1.per(a * b)
     def __pow__(p1, n):
         return p1.per(p1.rep ** n)
     def state(p1):
         return p1.per(p1.rep.state())
 
+    def adjoint(f):
+        """Apply the algebra's term involution without converting to expressions."""
+        adjoint = f.algebra.adjoint
+        return f.per(f.rep.per(dict(map(adjoint, f.rep.items()))))
+
     def reorder(f, *gens):
-        """Change generator order while preserving the represented expression."""
+        """Reorder generator coordinates, keeping the underlying algebra fixed.
+
+        For custom monomial relations, the caller must choose a permutation
+        respecting those relations to preserve the expression. If several
+        monomials map to the same representative, their coefficients add.
+        """
         if not gens:
             gens = tuple(sorted(f.gens, key=default_sort_key))
         if len(gens) != len(f.gens) or set(gens) != set(f.gens):
             raise GeneratorsError("Generators must be a permutation of the original generators.")
+        if gens == f.gens:
+            return f
+        if f.algebra is None:
+            raise ValueError("An algebra is required to reorder generators.")
         inds = [f.gens.index(gen) for gen in gens]
         perm = Permutation(inds)
-        algebra = f.algebra
-        func = lambda m: algebra.permute_monom(m, perm)
-        rep = f.rep.__class__(algebra, f.domain,
-            {func(m): c for m, c in f.rep.items()})
-        return f.per(rep, gens=gens)
+        pm = f.algebra.permute_monom
+        rep = {}
+        zero = f.domain.zero
+        for m, c in f.rep.items():
+            key = pm(m, perm)
+            rep[key] = rep.get(key, zero) + c
+        return f.per(f.rep.per(rep), gens=gens)
 
 
 class PseudoSMP(dict):
+    """Internal sparse storage. Operands must already use the same domain and
+    monomial conventions. Treat published representations as immutable.
+    """
     algebra: 'StateAlgebra'
     dom: Any
     _hash = None
@@ -239,12 +276,15 @@ class PseudoSMP(dict):
         return all(d(monom) <= 2 for monom in f.keys())
 
     def convert(self, domain):
-        return PseudoSMP(self.algebra, domain, {monom: domain.convert(coeff) for monom, coeff in self.items()})
+        if domain == self.dom:
+            return self
+        return PseudoSMP(self.algebra, domain,
+                         {monom: domain.convert(coeff, self.dom) for monom, coeff in self.items()})
 
     def __add__(p1, p2):
         # assume p1.ring == p2.ring and p1.domain == p2.domain
         zero = p1.dom.zero
-        p = dict(p1.copy())
+        p = p1.copy()
         for m, c in p2.items():
             if m in p:
                 p[m] += c
@@ -258,7 +298,7 @@ class PseudoSMP(dict):
     def __sub__(p1, p2):
         # assume p1.ring == p2.ring and p1.domain == p2.domain
         zero = p1.dom.zero
-        p = dict(p1.copy())
+        p = p1.copy()
         for m, c in p2.items():
             if m in p:
                 p[m] -= c
@@ -296,8 +336,9 @@ class PseudoSMP(dict):
         e = n
         while e > 0:
             if e % 2: r *= b
-            b *= b
             e //= 2
+            if e:
+                b *= b
         return r
 
     def __hash__(self):

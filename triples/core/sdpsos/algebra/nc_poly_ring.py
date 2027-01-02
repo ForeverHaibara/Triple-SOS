@@ -5,7 +5,7 @@ from sympy import Add, Mul
 from sympy.matrices.expressions import MatrixExpr, Identity as MatIdentity
 
 from .state_algebra import StateAlgebra
-from .basis import QModuleBasis
+from .basis import QModuleBasis, TwoSidedIdealBasis
 from .pseudo_poly import PseudoPoly
 
 if TYPE_CHECKING:
@@ -55,6 +55,8 @@ class NCPolyRing(StateAlgebra):
     and define the relation `a*a^{-1}=a^{-1}*a=1`.
     """
     def __init__(self, nvars, degree, is_homogeneous=True, symmetry=None):
+        if degree < 0:
+            raise ValueError("degree must be nonnegative.")
         self.nvars = nvars
         self.degree = degree
         self.is_homogeneous = is_homogeneous
@@ -63,6 +65,20 @@ class NCPolyRing(StateAlgebra):
         self._dict_monoms, self._inv_monoms = generate_monoms_nc(
             nvars, degree, hom=is_homogeneous
         )
+
+    def has_real_coefficients(self, poly) -> bool:
+        rep = poly.rep
+        dom = rep.dom
+        if not (dom.is_ZZ or dom.is_QQ or dom.is_RR
+                or (dom.is_AlgebraicField and dom.ext.is_real is True)):
+            if any(c.is_commutative is not True or c.is_real is False for c in poly.coeffs()):
+                return False
+        return True
+
+    def is_self_adjoint(self, poly) -> bool:
+        """Real coefficients and self-adjoint letters, as assumed by adjoint()."""
+        return self.has_real_coefficients(poly) and all(
+            poly.rep.get(m[::-1]) == c for m, c in poly.rep.items())
 
     def s(self, term: "TERM") -> "TERM":
         return term
@@ -114,8 +130,6 @@ class NCPolyRing(StateAlgebra):
     def infer_bases(self, poly: "Poly", qmodule: Dict[Any, "Poly"], ideal: Dict[Any, "Poly"]):
         is_homogeneous = self.is_homogeneous
         degree = self.degree
-        if len(ideal):
-            raise NotImplementedError
 
         qmodule_bases = {}
         for key, q in qmodule.items():
@@ -130,17 +144,22 @@ class NCPolyRing(StateAlgebra):
                 self.nvars, (degree - d)//2, hom=is_homogeneous)
             qmodule_bases[key] = QModuleBasis(self, q, basis=basis, dict_basis=dict_basis)
 
-        ideal_bases = {}
-        # for key, i in ideal.items():
-        #     d = i.total_degree()
-        #     if is_homogeneous and (not i.is_homogeneous):
-        #         ideal_bases[key] = IdealBasis(self, i, basis=[])
-        #         continue
-        #     if d > degree:
-        #         ideal_bases[key] = IdealBasis(self, i, basis=[])
-        #         continue
-        #     dict_basis, basis = generate_monoms(
-        #         self.nvars, (degree - d), hom=is_homogeneous)
-        #     ideal_bases[key] = IdealBasis(self, i, basis=basis, dict_basis=dict_basis)
+        word_cache = {}
+
+        def words(d):
+            if d not in word_cache:
+                word_cache[d] = generate_monoms_nc(self.nvars, d)[1]
+            return word_cache[d]
+
+        def word_pairs(h):
+            r = degree - h.total_degree()
+            if r < 0 or h.is_zero or (is_homogeneous and not h.is_homogeneous):
+                return
+            for total in ([r] if is_homogeneous else range(r, -1, -1)):
+                for i in range(total + 1):
+                    yield from product(words(i), words(total - i))
+
+        ideal_bases = {key: TwoSidedIdealBasis(self, h, word_pairs(h))
+                       for key, h in ideal.items()}
 
         return qmodule_bases, ideal_bases

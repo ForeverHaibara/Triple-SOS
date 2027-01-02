@@ -124,6 +124,11 @@ class ResultantEliminationProblems:
     def problem_heart_and_circle(cls):
         return (x**2+y**2-1)**3 - x**2*y**3, [], [x**2+y**2-4]
 
+    @classmethod
+    def problem_univariate(cls):
+        # SolvePolynomial must restore the certificate even when elimination leaves a constant.
+        return 3 - x**2 + x, [], [x, 1-x]
+
 
 @pytest.mark.slow
 @pytest.mark.parametrize("problem", ResultantEliminationProblems.collect().values(),

@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from .manifold import _Jet, _JetLayers
     from ..solution import Solution
 
-CHECK_SYMMETRY = True
 
 class SOSPoly(AtomSOSElement):
     """
@@ -56,6 +55,7 @@ class SOSPoly(AtomSOSElement):
         Use bases of a single degree. By default this is inferred from the
         target and generators. An explicit True also permits a zero target
         at the declared degree, as in the identity for rational SOS.
+        With True, nonhomogeneous generators receive empty multiplier bases.
     jet_recovery_rounds: int
         Maximum number of joint exposure searches at mixed orders.
         Zero keeps only the deductions from orders of a single sign.
@@ -205,23 +205,13 @@ class SOSPoly(AtomSOSElement):
             degree = self.poly.total_degree()
         else:
             degree = int(degree)
-            if degree < 0 or degree < self.poly.total_degree():
-                raise ValueError("The degree should be nonnegative and no smaller than the total degree of the polynomial.")
 
-        homogeneous_data = self.poly.is_homogeneous \
-            and all(_.is_homogeneous for _ in self._qmodule.values()) \
-            and all(_.is_homogeneous for _ in self._ideal.values())
-        target_degree_matches = self.poly.total_degree() == degree
         if is_homogeneous is None:
-            is_homogeneous = homogeneous_data and target_degree_matches
-        elif is_homogeneous and not (homogeneous_data and (target_degree_matches or self.poly.is_zero)):
-            raise ValueError("Homogeneous bases require homogeneous generators and a target of the declared degree.")
+            is_homogeneous = (self.poly.is_homogeneous and self.poly.total_degree() == degree
+                              and all(q.is_homogeneous for q in self._qmodule.values())
+                              and all(i.is_homogeneous for i in self._ideal.values()))
         self.algebra = PolyRing(len(gens), degree=degree,
             symmetry=symmetry, is_homogeneous=is_homogeneous)
-
-        if symmetry is not None and not self.algebra.is_symmetric(poly, symmetry):
-            raise ValueError("The polynomial is not symmetric under the given symmetry group.")
-
 
         self.roots = roots
         self._jet_recovery_rounds = max(0, jet_recovery_rounds)
@@ -437,7 +427,10 @@ class SOSPoly(AtomSOSElement):
 
         eqspace = {eq: x + space * self.sdp.y for eq, (x, space) in self._ideal_space.items()}
 
-        solution = sdp_solution_from_decomps(self.poly, decomp, eqspace,
+        target = self.poly
+        if self._parameters:
+            target = Poly(target.as_expr().xreplace(self.as_params()), *self.gens)
+        solution = sdp_solution_from_decomps(target, decomp, eqspace,
             qmodule          = qmodule,
             qmodule_bases    = self._qmodule_bases,
             ideal            = ideal,

@@ -22,7 +22,7 @@ from sympy import Float
 from sympy.matrices import MatrixBase
 from sympy.matrices import MutableDenseMatrix as Matrix
 from sympy.matrices.repmatrix import RepMatrix
-from sympy.polys.domains import ZZ, RR, CC # EXRAW >= 1.9
+from sympy.polys.domains import ZZ, QQ, RR, CC # EXRAW >= 1.9
 from sympy.polys.matrices.domainmatrix import DomainMatrix # polys.matrices >= 1.8
 from sympy.polys.matrices.ddm import DDM
 from sympy.polys.matrices.sdm import SDM
@@ -396,6 +396,15 @@ def is_zz_qq_mat(mat) -> bool:
     """
     return isinstance(mat, RepMatrix) and (mat._rep.domain.is_ZZ or mat._rep.domain.is_QQ)
 
+
+def is_nonnegative_mat(mat: MatrixBase) -> bool:
+    """Return True only if every entry of the SymPy matrix is provably nonnegative."""
+    if isinstance(mat, RepMatrix):
+        if mat._rep.domain in (ZZ, QQ, RR):
+            return all(v >= 0 for v in mat._rep.iter_values())
+    return all(entry.is_nonnegative is True for entry in mat)
+
+
 def is_numerical_mat(mat: MatrixLike) -> bool:
     """
     Judge whether a matrix is numerical, including RR, EX(RAW) with Float and numpy arrays.
@@ -411,6 +420,7 @@ def is_numerical_mat(mat: MatrixLike) -> bool:
     elif isinstance(mat, MatrixBase) and mat.has(Float):
         return True
     return False
+
 
 def free_symbols_of_mat(mat: MatrixLike) -> Set['Basic']:
     """

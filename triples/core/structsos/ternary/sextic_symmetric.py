@@ -1149,6 +1149,10 @@ def _structsos_sextic_iran96_trivial(coeff: 'Coeff'):
     """
     Solve easy cases of Iran96 type inequalities where degree
     lifting is not needed.
+
+    Examples
+    --------
+    => s(a5(b+c)-3a4(b2+c2)+10a3b3-6a4bc+3a3bc(b+c)-6a2b2c2)
     """
     m, p, q, w, z = coeff((5,1,0)), coeff((4,2,0)), coeff((3,3,0)), coeff((4,1,1)), coeff((3,2,1))
     rem = coeff((2,2,2)) + 3*((m + p + z) * 2 + q + w)
@@ -1264,22 +1268,21 @@ def _structsos_sextic_iran96_trivial(coeff: 'Coeff'):
         # 3m(m+q-v+2u) >= 3(p-u)^2               => v <= m+q-(p-u)^2/m+2u
         # -m - 2*p + 4*u - v + w >= 0            => v <= 4u+w-m-2p
         # -p + u + 2*v + w + z >= 0              => v >= (-u+p-w-z)/2
-        u = -(-2*m - 5*p + 3*w + z)/9
-        v = (-u + p - w - z)/2
-        if u >= 0 and v >= 0:
-            pass
-        elif u >= 0 and v < 0:
-            u = (2*p+m-w) / 4
-        elif u < 0:
-            u = 0
-            v = max(0, (-u+p-w-z)/2)
+        # Take the smallest admissible v. The linear upper bound then
+        # gives u >= low. Try low first to keep a zero weight if possible.
+        d = p-w-z
+        low = max(0, (m+2*p-w)/4, (2*m+5*p-3*w-z)/9)
 
-        tmp = m + q - (p-u)**2/m + 2*u
-        if v <= tmp:
-            pass
-        elif m + p >= u: # symmetric axis of the parabola >= u
-            u = m + p
-            v = max(0, (-u+p-w-z)/2)
+        def weights(u):
+            return max(0, (d-u)/2), m+q-(p-u)**2/m+2*u
+
+        u = low
+        v, tmp = weights(u)
+        if v > tmp:
+            # tmp-v is concave, with parabola vertices p+5m/4 to the
+            # left of d and p+m to the right. Clip its maximizer to u >= low.
+            u = max(low, p+m, min(d, p+5*m/4))
+            v, tmp = weights(u)
 
         if u >= 0 and 0 <= v <= tmp and v <= 4*u+w-m-2*p and v >= (-u+p-w-z)/2:
             _y = [

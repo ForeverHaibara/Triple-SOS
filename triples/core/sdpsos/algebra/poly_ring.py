@@ -24,6 +24,8 @@ class PolyRing(CommutativeStateAlgebra):
     `(d1+d1', d2+d2', ..., dn+dn')`.
     """
     def __init__(self, nvars, degree, is_homogeneous=True, symmetry=None):
+        if degree < 0:
+            raise ValueError("degree must be nonnegative.")
         self.nvars = nvars
         self.degree = degree
         self.is_homogeneous = is_homogeneous
@@ -55,8 +57,24 @@ class PolyRing(CommutativeStateAlgebra):
             setattr(self, 's', state)
             setattr(self, 'permute', permute)
 
-    # def s(self, term: TERM) -> TERM:
-        # return term
+    def __contains__(self, poly: Poly) -> bool:
+        from .pseudo_poly import PseudoPoly
+        if isinstance(poly, PseudoPoly):
+            if type(poly.algebra) is not type(self):
+                return False
+        elif not isinstance(poly, Poly):
+            return False
+        if len(poly.gens) != self.nvars:
+            return False
+        if poly.is_zero:
+            return True
+        degree = poly.total_degree()
+        if degree > self.degree:
+            return False
+        if self.is_homogeneous and (degree != self.degree or not poly.is_homogeneous):
+            return False
+        # One coefficient per orbit suffices only for invariant polynomials.
+        return self.is_symmetric(poly)
 
     def permute_monom(self, monom: 'MONOM', perm: 'Permutation') -> 'MONOM':
         return tuple([monom[i] for i in perm._array_form])

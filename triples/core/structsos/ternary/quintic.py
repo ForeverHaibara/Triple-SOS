@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, List
 
-from sympy import QQ, Add, Expr, Float, Integer, Rational, Symbol, sqrt
+from sympy import QQ, Add, Integer, Rational, Symbol, sqrt
 from sympy.polys.matrices.domainmatrix import DomainMatrix
 from sympy.polys.rootisolation import dup_isolate_real_roots_list
 
@@ -9,7 +9,7 @@ from .quintic_symmetric import structsos_quintic_symmetric
 from .utils import align_cyclic_group
 from ..utils import congruence_solve, quadratic_weighting, rationalize_func, sum_y_exprs
 from ....sdp import congruence
-from ....utils.polytools import dup_count_real_roots, poly_lift
+from ....utils.polytools import dup_count_real_roots, intervals, poly_lift
 from ....utils.roots import nroots, rationalize, rationalize_bound
 
 
@@ -1741,13 +1741,16 @@ def _structsos_quintic_hexagon(coeff: 'Coeff'):
     Try solving quintics without s(a^5).
 
     Theorem 1.
-    When Det = 64*p^3-16*p^2*q^2+8*p*q*z^2+32*p*q*z-256*p*q+64*q^3-z^4-24*z^3-192*z^2-512*z >= 0,
-    we have f(a,b,c) = s(a^4b + pa^3b^2 + qa^2b^3 + ab^4 + za^3bc - (p+q+z+2)a^2b^2c) >= 0.
+    When `Det = 64*p^3-16*p^2*q^2+8*p*q*z^2+32*p*q*z-256*p*q+64*q^3-z^4-24*z^3-192*z^2-512*z >= 0`,
+    we have `f(a,b,c) = s(a^4b + pa^3b^2 + qa^2b^3 + ab^4 + za^3bc - (p+q+z+2)a^2b^2c) >= 0`.
 
-    Proof: Take w = z + 8, u = 4(2p^2-qw)/(w^2-4pq), v = 4(2q^2-pw)/(w^2-4pq),
-    and t = (4pq-w^2)^2/(8(2p+2q+w)(3(p-q)^2+(w-p-q)^2)),
-    then 1 - t = Det/... >= 0, and we have
-    f(a,b,c) = t*sum c(a^2-b^2+u(ab-ac)+v(bc-ab))^2 + (1 - t)sum c(a-b)^4 >= 0.
+    Proof: Take `w = z + 8`, `u = 4(2p^2-qw)/(w^2-4pq)`, `v = 4(2q^2-pw)/(w^2-4pq)`,
+    and `t = (4pq-w^2)^2/(8(2p+2q+w)(3(p-q)^2+(w-p-q)^2))`,
+    then `1 - t = Det/... >= 0`, and we have
+
+    ```
+    f(a,b,c) = t*CyclicSum(c(a**2-b**2+u(ab-ac)+v(bc-ab))**2) + (1 - t)*CyclicSum(c(a-b)**4) >= 0.
+    ```
 
     Examples
     --------
@@ -1763,7 +1766,9 @@ def _structsos_quintic_hexagon(coeff: 'Coeff'):
 
     => s(4a4b+a4c-3a3b2-16a3bc+2a3c2+12a2b2c)
 
-    => s(a4b-3a3b2+6a2b3+3ab4-7a3bc) # doctest:+SKIP
+    => s(a4b-3a3b2+6a2b3+3ab4-7a3bc)
+
+    => s(2a4b+ab4-a3b2+a2b3-12a3bc+9a2b2c)
 
     => s(a4b+7a4c-3a3b2-17a3bc-a3c2+13a2b2c)
 
@@ -1772,7 +1777,7 @@ def _structsos_quintic_hexagon(coeff: 'Coeff'):
     => s((23(b-a)+31c)(a2-b2+(ab-ac)+2(bc-ab))2) # doctest:+SKIP
 
     Reference
-    -------
+    ---------
     [1] https://artofproblemsolving.com/community/u426077h2246130p17263853
     """
     if coeff((5,0,0)) != 0 or coeff((4,1,0)) < 0 or coeff((1,4,0)) < 0:
@@ -1793,152 +1798,91 @@ def _structsos_quintic_hexagon(coeff: 'Coeff'):
         # f / coeff((4,1,0)) >= s(c(a^2-b^2+u(ab-ac)+v(bc-ab))^2)
         coeff410 = coeff((4,1,0))
 
-        p, q, z = coeff((3,2,0)) / coeff410, coeff((2,3,0)) / coeff410, coeff((3,1,1)) / coeff410
-        solution = _solve_quintic_hexagon_pqz(coeff, p, q, z, mul = coeff410)
+        solution = _solve_quintic_hexagon_pqz(
+            coeff, coeff((3,2,0))/coeff410, coeff((2,3,0))/coeff410,
+            coeff((3,1,1))/coeff410, mul=coeff410)
         if solution is not None:
             return solution + rem * CyclicSum(a**2*b**2*c)
 
-        if not coeff.is_rational:
+    K = coeff.domain
+
+    X, Y, p, q, z = [coeff.rep.get(m, K.zero) for m in
+                     [(1,4,0), (4,1,0), (3,2,0), (2,3,0), (3,1,1)]]
+    if p == X-Y and q == Y-X and coeff.wrap(z + 4*(X+Y)) >= 0:
+        # Take orthogonal coefficient vectors for a(a-b), b(a-b) and
+        # their sum for both a(b-c) and b(c-a).
+        W = a*(b-c) + b*(c-a)
+        P, Q = a*(a-b)+W, b*(a-b)+W
+        r, h, lam = K.zero, K.zero, z/2 + 2*(X+Y)
+    else:
+        params = _quintic_hexagon_parameters(coeff, X, Y, p, q, z)
+        if params is None:
             return None
+        t, s, r, h, lam = params
+        P = a*(a-b) + coeff.to_sympy(t)*a*(b-c)
+        Q = b*(a-b) + coeff.to_sympy(s)*b*(c-a)
 
-        # backup plan:
-        # u^2-2v <= p   --->  v <= (u^2-p)/2
-        # v^2-2u <= q   --->  (u^2-p)^2/4 - 2u <= q
+    # Complete the square in [[X, r], [r, Y]] only after finding a point.
+    return (coeff.to_sympy(X)*CyclicSum(c*(P + coeff.to_sympy(r/X)*Q).expand()**2)
+            + coeff.to_sympy(Y-r*r/X)*CyclicSum(c*Q.expand()**2)
+            + coeff.to_sympy(h)*CyclicSum(c*b**2*(c-a)**2)
+            + coeff.to_sympy(lam)*CyclicProduct(a)*CyclicSum((a-b)**2)
+            + rem*CyclicProduct(a)*CyclicSum(a*b))
 
-        eq = coeff.from_list([1, 0, -2*p, -8, p**2 - 4*q], (a,)).as_poly()
-        u, v = None, None
 
-        for root in eq.ground_roots():
-            if isinstance(root, Rational):
-                u = root
-                v = (u ** 2 - p) / 2
-                if -2 * u * v <= z:
-                    break
-                u, v = None, None
-        if (u is None or v is None) and (not coeff.is_rational):
+def _quintic_hexagon_parameters(coeff: 'Coeff', X, Y, p, q, z):
+    """
+    In the basis `P = a(a-b) + t*a(b-c), Q = b(a-b) + s*b(c-a)`, seek
+    ```
+        sum c*(X*P^2 + 2*r*P*Q + Y*Q^2 + h*b^2*(c-a)^2)
+            + lam*abc*sum (a-b)^2.
+    ```
+    Matching `p` fixes `s`. Matching `q` and `z` gives `h` and `lam = I + L*r`.
+    For `I >= 0`, `r = 0` suffices.
+    For `I < 0`, the smallest possible `|r|` is attained at `lam = 0`.
+    Thus `r^2 <= X*Y` reduces to `I^2 <= X*Y*L^2` over the original field.
+    """
+    K = coeff.domain
+
+    inv = K.one/(2*Y)
+
+    def constraints(t):
+        # Use the same formulas for field elements and the indeterminate.
+        s = (t*t*X-p)*inv
+        h = t*(2*X)+q-s*s*Y
+        I = (1-t)*X + (1-s)*Y + z/2
+        L = t+s+t*s-2
+        return s, h, I, L
+
+    def try_point(t):
+        s, h, I, L = constraints(t)
+        if coeff.wrap(s) < 0 or coeff.wrap(h) < 0:
             return None
+        if X == Y:
+            # Prefer a rank-one block when its endpoint lies in the field.
+            r = X if coeff.wrap(L) >= 0 else -X
+        elif coeff.wrap(I) >= 0:
+            r = K.zero
+        elif L:
+            r = -I/L
+        else:
+            return None
+        lam = I + L*r
+        if coeff.wrap(X*Y-r*r) >= 0 and coeff.wrap(lam) >= 0:
+            return t, s, r, h, lam
 
-        if u is None:
-            try:
-                for root in nroots(eq, real=True):
-                    if -root * (root**2 - p) <= z:
-                        direction = 1 if eq.diff().eval(root) <= 0 else -1
-                        for u in rationalize_bound(root, direction, compulsory = True):
-                            if eq(u) <= 0:
-                                v = (u ** 2 - p) / 2
-                                if -2 * u * v <= z:
-                                    break
-                        else:
-                            u, v = None, None
-            except Exception:
-                pass
-
-        if u is not None:
-            y = [
-                1,
-                q - (v **2 - 2 * u),
-                (z + 2 * u * v) / 2,
-                rem / coeff410
-            ]
-            if all(_ >= 0 for _ in y):
-                y = [_ * coeff410 for _ in y]
-                exprs = [
-                    CyclicSum(c*(a**2 - b**2 + u*(a*b-a*c) + v*(b*c-a*b))**2),
-                    CyclicSum(a**2*b*(b-c)**2),
-                    CyclicProduct(a) * CyclicSum((b-c)**2),
-                    CyclicProduct(a) * CyclicSum(a*b)
-                ]
-                return sum_y_exprs(y, exprs)
-
-        # The case must have been solved above.
-        # If not, the problem is false.
-        return None
-
-
-    if coeff.is_rational:
-        # solve trivial case:
-        # Try to represent f(a,b,c) in the form
-        # xs(c(a^2-b^2+u(ab-ac)+v(bc-ab))^2) + zs(c(a-b)^4) - ys(c(a^2-b^2+u(ab-ac)+v(bc-ab))(a-b)^2)
-        # Then, when y^2 <= 4xz, the result is positive semidefinite.
-        y = (coeff((4,1,0)) - coeff((1,4,0))) / 2
-        s = (coeff((4,1,0)) + coeff((1,4,0))) / 2 # s = x + z
-        x = s / 2 + sqrt(coeff((4,1,0)) * coeff((1,4,0))) / 2
-        g, h = coeff((3,2,0)), coeff((2,3,0))
-        if isinstance(x, Expr) and not isinstance(x, Rational):
-            x = x.n(15)
-
-        # u^2x - 2vx - vy = g => v = (u^2x - g) / (2x + y)
-        # v^2x - 2ux + uy = h
-
-
-        def _compute_uvcoef(u, x, y, s, g):
-            # coef is the coefficient of a^3bc
-            u = coeff.convert(u)
-            v = (u**2*x - g) / (2*x + y)
-            coef = -2*u*v*x - 2*u*y + 2*v*y - 8*(s - x)
-            return u, v, coef
-
-        def _solve_uvcoef(x, y, g, h, s):
-            x = coeff.convert(x)
-            eq = coeff.from_list([
-                x**3, 0, -2*g*x**2, (-8*x**3 - 4*x**2*y + 2*x*y**2 + y**3), g**2*x - 4*h*x**2 - 4*h*x*y - h*y**2
-            ], (a,)).as_poly()
-
-            roots = nroots(eq, method='factor', real = True, nonnegative = True)
-            for root in roots:
-                _, v, coef = _compute_uvcoef(root, x, y, s, g)
-                if coef <= coeff((3,1,1)):
-                    return root, v, coef
-
-
-        params = _solve_uvcoef(x, y, g, h, s)
-        if params is not None and not isinstance(x, Rational):
-            # perturb x to be slightly smaller
-            for x_ in rationalize_bound(x, direction = -1, compulsory = True):
-                if x_ < s / 2:
-                    continue
-                params = _solve_uvcoef(x_, y, g, h, s)
-                if params is not None:
-                    x = x_
-                    break
-                params = None
-
+    one = K.one
+    for t in (one, 2*one, 3*one, K.zero, one/2):
+        params = try_point(t)
         if params is not None:
-            # now that x is rational
-            u, v, coef = params
+            return params
 
-            if isinstance(u, Float) and (not coeff.domain.is_RR):
-                direction = -1 if (4*u*x**2*(-g + u**2*x)/(2*x + y)**2 - 2*x + y) > 0 else 1
-                for u_ in rationalize_bound(u, direction = direction, compulsory = True):
-                    u_, v, coef = _compute_uvcoef(u_, x, y, s, g)
-                    if v**2*x - 2*u*x + u*y <= h and coef <= coeff((3,1,1)):
-                        u = u_
-                        break
-                else:
-                    u = None
-
-            # print(x, params, u, v, (u**2*x - 2*v*x - v*y), (v**2*x - 2*u*x + u*y))
-            if u is not None:
-                u, x = coeff.convert(u), coeff.convert(x)
-                z = s - x
-                _y = [
-                    x,
-                    z - y**2 / 4 / x,
-                    g - (u**2*x - 2*v*x - v*y),
-                    h - (v**2*x - 2*u*x + u*y),
-                    (coeff((3,1,1)) - (-2*u*v*x - 2*u*y + 2*v*y - 8*(s - x))) / 2,
-                    rem
-                ]
-                if all(_ >= 0 for _ in _y):
-                    exprs = [
-                        CyclicSum(c*((1-y/(2*x))*a**2-(1+y/(2*x))*b**2+(y/x+u-v)*a*b + v*b*c -u*a*c)**2),
-                        CyclicSum(c*(a-b)**4),
-                        CyclicSum(b*c**2*(a-b)**2),
-                        CyclicSum(a*c**2*(a-b)**2),
-                        CyclicProduct(a) * CyclicSum((a-b)**2),
-                        CyclicProduct(a) * CyclicSum(a*b)
-                    ]
-                    return sum_y_exprs(_y, exprs)
-
-
-    return None
+    # Sampling h alone can miss a narrow overlap with the PSD constraint.
+    t = coeff.from_list([one, K.zero], (coeff.gens[0],)).rep
+    s, h, I, L = constraints(t)
+    boundaries = [h, s, I, L**2*(X*Y)-I**2]
+    polys = [coeff.from_rep(f).as_poly() for f in boundaries]
+    for point in intervals(polys, K):
+        params = try_point(point)
+        if params is not None:
+            return params

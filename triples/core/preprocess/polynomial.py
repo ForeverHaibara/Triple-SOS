@@ -91,10 +91,14 @@ class SolvePolynomial(TransformNode):
             }
         )
 
+        def composed_restoration(x):
+            if x is None:
+                return None
+            return sqf**2 * power_restore(res_restore(x))
 
         if problem.expr.total_degree() <= 0 and problem.expr.LC() >= 0:
             # nonnegative constant to prove
-            self.solution = problem.expr.LC() * sqf**2
+            self.solution = composed_restoration(problem.expr.LC())
             self.finished = True
             return
 
@@ -114,11 +118,6 @@ class SolvePolynomial(TransformNode):
         ]
 
         self.state = -1
-
-        def composed_restoration(x):
-            if x is None:
-                return None
-            return sqf**2 * power_restore(res_restore(x))
 
         self.restorations = dict.fromkeys(self.children, composed_restoration)
 

@@ -192,11 +192,6 @@ class QModuleBasis(SOSBasis):
         raise NotImplementedError
 
 
-class TwoSidedIdealBasis(SOSBasis):
-    # TO BE IMPLEMENTED
-    ...
-
-
 class IdealBasis(SOSBasis):
     ideal: "Poly"
     def __init__(self,
@@ -215,8 +210,6 @@ class IdealBasis(SOSBasis):
         self.symmetry = self._identify_symmetry(ideal)
 
     def _localizing_mapping(self, domain: Any=None) -> Callable[[int], List["TERM"]]:
-        # be careful that it should be a two-sided ideal for non-commutative algebra,
-        # let's think more about it.
         if domain is None:
             domain = self.ideal.domain
         algebra = self.algebra
@@ -275,3 +268,33 @@ class IdealBasis(SOSBasis):
             visited.update(s)
             equal_entries.append(list(s))
         return equal_entries
+
+
+class TwoSidedIdealBasis(IdealBasis):
+    """Free coefficients of u h v and, when independent, u h* v in a free algebra."""
+
+    def __init__(self, algebra, ideal, pairs):
+        adj = ideal.adjoint()
+        flags = (False,) if adj.rep == ideal.rep or adj.rep == (-ideal).rep else (False, True)
+        super().__init__(algebra, ideal, [(u, star, v) for u, v in pairs for star in flags])
+
+    def _localizing_mapping(self, domain=None):
+        algebra = self.algebra
+        if domain is None:
+            domain = self.ideal.domain
+        terms = algebra.terms(self.ideal.set_domain(domain))
+        generators = (terms, [algebra.adjoint(t) for t in terms])
+        mul, index, one = algebra.mul, algebra.index, domain.one
+
+        def _mapping(i):
+            u, star, v = self._basis[i]
+            # Concatenation with fixed words is injective in the free algebra.
+            column = {}
+            for t in generators[star]:
+                word, c = mul(mul((u, one), t), (v, one))
+                column[index(word)] = c
+            return column
+        return _mapping
+
+    def get_equal_entries(self):
+        return []

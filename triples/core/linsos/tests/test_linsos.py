@@ -1,8 +1,9 @@
 from sympy.abc import a, b, c, x, y
-from sympy import sqrt
+from sympy import Matrix, sqrt
 
 from ..linsos import LinearSOS
 from ....testing.doctest_parser import solution_checker
+
 
 def test_linsos_tangents():
     p1 = (a**2+b**2+c**2-a*b-b*c-c*a) - 2*(a+b+c) + 4 + 2*a*b*c
@@ -36,3 +37,25 @@ def test_linsos_domain():
     sol = LinearSOS(p2, [], {x**2+y**2-4*x-2*y-4: a})
     assert sol is not None
     solution_checker(sol, p2, [], {x**2+y**2-4*x-2*y-4: a})
+
+
+def test_linsos_specifying_solver():
+    try:
+        # SymPy >= 1.13
+        from sympy.solvers.simplex import linprog, InfeasibleLPError
+    except ImportError:
+        return
+    from types import SimpleNamespace
+    def _linprog(c, A_eq, b_eq, **kwargs):
+        def to_qq(M):
+            return Matrix((M * 12).tolist()).applyfunc(round)/12
+        c, A_eq, b_eq = to_qq(c), to_qq(A_eq), to_qq(b_eq)
+        try:
+            result = linprog(c, A_eq=A_eq, b_eq=b_eq)
+            return SimpleNamespace(x=result[1], success=True)
+        except InfeasibleLPError:
+            return SimpleNamespace(x=None, success=False, message="Infeasible LP")
+
+    sol = LinearSOS(a*(a-b)*(a-c)+b*(b-c)*(b-a)+c*(c-a)*(c-b), [a,b,c],
+                    linprog_options={"method": _linprog})
+    return sol

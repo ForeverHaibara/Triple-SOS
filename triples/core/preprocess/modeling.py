@@ -434,10 +434,10 @@ class ReformulateAlgebraic(ProofNode):
         if self.problem.roots is not None:
             new_problem.roots = self.problem.roots.transform(inverse, fs)
 
-        if configs["recompute_constraints"]:
-            new_problem = new_problem.recompute_constraints()
-
         if new_problem.is_commutative:
+            # Scalar factor and sign rules do not apply to operator products.
+            if configs["recompute_constraints"]:
+                new_problem = new_problem.recompute_constraints()
             solver = CancelDenominator(new_problem, {"irrational_expr": helper.has_radical})
         else:
             solver = SolveNCPSD(new_problem)

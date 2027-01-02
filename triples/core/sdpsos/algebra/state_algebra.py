@@ -50,6 +50,33 @@ class StateAlgebra:
 
     _dict_monoms: Dict[MONOM, int] # monom: index
     _inv_monoms: List[MONOM] # index: monom
+    nvars: int
+    degree: int
+    is_homogeneous: bool
+
+    def _hashable_content(self):
+        """Structural parameters must stay fixed once the basis is built."""
+        symmetry = self.symmetry
+        if isinstance(symmetry, dict):
+            symmetry = frozenset(symmetry.items())
+        return self.nvars, self.degree, self.is_homogeneous, symmetry
+
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return self is other or self._hashable_content() == other._hashable_content()
+
+    def __hash__(self):
+        return hash((type(self), self._hashable_content()))
+
+    def _repr_args(self):
+        args = [f"nvars={self.nvars}", f"degree={self.degree}", f"is_homogeneous={self.is_homogeneous}"]
+        if self.symmetry is not None:
+            args.append(f"symmetry={self.symmetry!r}")
+        return args
+
+    def __repr__(self):
+        return f"{type(self).__name__}({', '.join(self._repr_args())})"
 
     def __len__(self):
         """Number of monomials in the (degree-truncated) algebra."""
@@ -84,6 +111,9 @@ class StateAlgebra:
         Other monomial representations must implement the same action on
         generator multiplicities, preserving word order and moment factors.
         The permutation must have the same size as the number of generators.
+
+        For symmetry computations, callers must use permutations that respect
+        monomial equivalence and act bijectively on the representatives.
         """
         raise NotImplementedError
 
@@ -110,7 +140,7 @@ class StateAlgebra:
         if isinstance(perm, Permutation):
             return _check_single(perm)
         if isinstance(perm, PermutationGroup):
-            return all(_check_single(p) for p in perm.elements)
+            perm = perm.generators
         return all(_check_single(p) for p in perm)
 
     def s(self, term: TERM) -> TERM:
@@ -124,18 +154,27 @@ class StateAlgebra:
         """
         return poly.rep.terms() if (not poly.is_zero) else []
 
-    def arraylize(self, poly: "Poly", state: bool = False) -> "Matrix":
+    def __contains__(self, poly: "Poly") -> bool:
+        """Whether this basis contains all terms, regardless of the source truncation."""
+        from .pseudo_poly import PseudoPoly
+        return (isinstance(poly, PseudoPoly) and len(poly.gens) == self.nvars
+                and type(poly.algebra) is type(self)
+                and all(m in self._dict_monoms for m in poly.rep))
+
+    def arraylize(self, poly: "Poly", state: bool = False, *, strict: bool = False) -> "Matrix":
         """
         Convert a polynomial to a sympy vector (Matrix). The polynomial
         should lie in the algebra. Monomials outside the (degree-truncated)
-        algebra will be automatically ignored.
+        algebra are ignored by default. With strict=True, check membership
+        before projection.
         """
+        if strict and poly not in self:
+            raise ValueError(f"Polynomial does not belong to {self!r}.")
         vec = {}
         for monom, coeff in self.terms(poly):
             ind = self._dict_monoms.get(monom)
-            if ind is None:
-                continue
-            vec[ind] = {0: coeff}
+            if ind is not None:
+                vec[ind] = {0: coeff}
         return rep_matrix_from_dict(vec, (len(self), 1), poly.domain)
 
     def as_expr(self, poly: "Poly", **kwargs) -> Expr:

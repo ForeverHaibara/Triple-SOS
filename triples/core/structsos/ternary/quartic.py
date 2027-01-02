@@ -862,6 +862,25 @@ def _structsos_acyclic_quartic_symmetric_real(coeff: 'Coeff', real = True):
             sol2 = (a-b)**2*sol2.together()
         return sol1 + sol2
 
+    def affine_gram(params, trials, round_params=False):
+        # Certify simple points before building any polynomial minors.
+        # The odd block often rules out a trial without a full congruence.
+        for point in trials:
+            values = params(point)
+            _, h, k, j = values
+            x, y, z = q2-2*h, q1/2-k, q0-2*j
+            if ge(x) and ge(z) and ge(x*z-y*y):
+                solution = finish(values, round_params)
+                if solution is not None:
+                    return solution
+
+        polys = _gram_polys(gram_rows(params(zero)), gram_rows(params(one)), a, domain)
+        for point in intervals(polys, domain):
+            if point not in trials and all(ge(p.rep.eval(point)) for p in polys):
+                solution = finish(params(point), round_params)
+                if solution is not None:
+                    return solution
+
     def transform(p, degree, direction):
         """
         Move the direction (direction, 1) to (X, Y) = (1, 0).
@@ -923,14 +942,7 @@ def _structsos_acyclic_quartic_symmetric_real(coeff: 'Coeff', real = True):
                 [-ag*t, v, k, ag]
             ], direction)
 
-        params0, params1 = params(zero), params(one)
-        polys = _gram_polys(gram_rows(params0), gram_rows(params1), a, domain)
-        candidates = [zero, qq.rep.nth(0)/2] + intervals(polys, domain)
-        for k in candidates:
-            if all(ge(p.rep.eval(k)) for p in polys):
-                solution = finish(params(k), round_params)
-                if solution is not None:
-                    return solution
+        return affine_gram(params, (zero, qq.rep.nth(0)/2), round_params)
 
     def plane(pg, qg, ag, direction, round_params=False):
         """
@@ -993,7 +1005,13 @@ def _structsos_acyclic_quartic_symmetric_real(coeff: 'Coeff', real = True):
         # Schur complements give |k-center|**2 <= alpha*beta and
         # k <= upper. Their intersection is nonempty iff beta >= 0
         # and (gap >= 0 or alpha*beta-gap**2 >= 0).
-        for h in [zero, v] + intervals([beta, gap, det], domain):
+        def candidates():
+            yield zero
+            if v:
+                yield v
+            yield from intervals([beta, gap, det], domain)
+
+        for h in candidates():
             if ge(beta.rep.eval(h)) and (ge(gap.rep.eval(h)) or ge(det.rep.eval(h))):
                 center_h, upper_h = center.rep.eval(h), upper.rep.eval(h)
                 k = center_h if ge(upper_h-center_h) else upper_h
@@ -1008,14 +1026,13 @@ def _structsos_acyclic_quartic_symmetric_real(coeff: 'Coeff', real = True):
         H = factors[0][0]
         multiplier = cv(multiplier)
         h2, h1, h0 = [H.rep.nth(i) for i in (2, 1, 0)]
-        params0 = [multiplier*h2*h0, zero, zero, zero]
-        params1 = [params0[0], h2, h1, h0]
-        polys = _gram_polys(gram_rows(params0), gram_rows(params1), a, domain)
-        for theta in [zero] + intervals(polys, domain):
-            if all(ge(p.rep.eval(theta)) for p in polys):
-                solution = finish([params0[0], theta*h2, theta*h1, theta*h0])
-                if solution is not None:
-                    return solution
+
+        def params(theta):
+            return [multiplier*h2*h0, theta*h2, theta*h1, theta*h0]
+
+        solution = affine_gram(params, (zero,))
+        if solution is not None:
+            return solution
 
     # Exact ground roots are tried first. Approximations never bypass
     # the final PSD checks or change the polynomial being certified.
